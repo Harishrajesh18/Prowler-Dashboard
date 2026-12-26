@@ -1,0 +1,21 @@
+services:
+  prowler-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: prowler-hub
+    ports:
+      - "4000:4000"
+    environment:
+      - NODE_ENV=production
+      - PORT=4000
+      - PROWLER_BIN=/opt/prowler-venv/bin/prowler
+      # Set strong secrets in production (.env file):
+      # - PROWLER_MASTER_KEY=<64-hex-or-long-random-string>
+      # - JWT_SECRET=<long-random-string>
+    volumes:
+      - prowler-data:/app/server/data
+    restart: unless-stopped
+
+volumes:
+  prowler-data:

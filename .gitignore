@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.venv-prowler/
+server/data/*.db
+server/data/*.db-*
+server/data/.master.key
+server/data/reports/*
+!server/data/reports/.gitkeep
+.env
+*.log
