@@ -41,7 +41,7 @@ export default function LoginView({ onLogin, theme, onToggleTheme }) {
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(79,70,229,0.28),_transparent_60%)] pointer-events-none" />
       <div className="w-full max-w-md relative z-10">
         <div className="text-center mb-7">
-          <div className="inline-flex items-center justify-center px-5 py-3 rounded-2xl bg-white shadow-lg shadow-sky-500/20 mb-4">
+          <div className="logo-pill inline-flex items-center justify-center px-6 py-3 rounded-2xl shadow-lg shadow-sky-500/20 mb-4">
             <img src="/shellkode-logo.png" alt="Shellkode" className="h-9 w-auto object-contain" />
           </div>
           <h1 className="text-2xl font-extrabold text-white tracking-tight">Shellkode Security Audit</h1>

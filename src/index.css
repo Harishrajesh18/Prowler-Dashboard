@@ -103,6 +103,12 @@ html.dark .recharts-tooltip-label { color: #f8fafc !important; font-weight: 700;
 .scrollbar-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
 html.dark .scrollbar-thin::-webkit-scrollbar-thumb { background: #334155; }
 
+/* Pure white brand pill for Shellkode logo (remains crisp in both Light & Dark themes) */
+.logo-pill {
+  background-color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+}
+
 /* Highest Vulnerability Client Banner (Light & Dark) */
 .risk-banner {
   background: linear-gradient(90deg, #fef2f2 0%, #fff7ed 50%, #ffffff 100%);
