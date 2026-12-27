@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -110,7 +110,39 @@ export function resolveAwsEnv(account) {
   return { env, roleArn: null, externalId: null };
 }
 
-async function runLiveProwlerCli(account, regions) {
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+}
+
+function appendBatchLog(batchId, line) {
+  try {
+    const row = db.prepare('SELECT progress_log FROM scan_batches WHERE id = ?').get(batchId);
+    const stamp = new Date().toISOString().slice(11, 19);
+    const clean = stripAnsi(line).trim();
+    if (!clean) return;
+    let next = `${row?.progress_log ? `${row.progress_log}\n` : ''}[${stamp}] ${clean}`;
+    if (next.length > 16000) next = next.slice(next.length - 16000);
+    db.prepare('UPDATE scan_batches SET progress_log = ? WHERE id = ?').run(next, batchId);
+  } catch {
+    // non-fatal
+  }
+}
+
+function findCsvFilesRecursive(dir) {
+  const results = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...findCsvFilesRecursive(full));
+    } else if (entry.name.toLowerCase().endsWith('.csv')) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+async function runLiveProwlerCli(account, regions, batchId = null) {
   const prowlerStatus = await getProwlerStatus();
   if (!prowlerStatus.installed || !prowlerStatus.bin) {
     throw new Error('Prowler CLI is not installed on this host.');
@@ -118,7 +150,11 @@ async function runLiveProwlerCli(account, regions) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prowler-hub-'));
   try {
     const { env, roleArn, externalId } = resolveAwsEnv(account);
-    const args = ['aws', '-M', 'csv', '-o', tmpDir, '--no-banner'];
+    env.PYTHONUNBUFFERED = '1';
+    env.NO_COLOR = '1';
+    env.AWS_DEFAULT_REGION = (regions && regions[0]) || env.AWS_DEFAULT_REGION || 'us-east-1';
+
+    const args = ['aws', '-M', 'csv', '-o', tmpDir, '--no-banner', '--no-color', '--ignore-exit-code-3'];
     if (regions && regions.length > 0) {
       args.push('-f', ...regions);
     }
@@ -127,13 +163,61 @@ async function runLiveProwlerCli(account, regions) {
       if (externalId) args.push('--external-id', externalId);
       if (account.role_session_name) args.push('--role-session-name', account.role_session_name);
     }
-    await execFileAsync(prowlerStatus.bin, args, { env, timeout: 1000 * 60 * 30, maxBuffer: 50 * 1024 * 1024 });
-    const files = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.csv'));
-    if (files.length === 0) {
-      throw new Error('Prowler finished without generating a CSV output file.');
+
+    if (batchId) {
+      appendBatchLog(batchId, `Launching Prowler (${prowlerStatus.version || 'CLI'}) for ${account.account_name} (${account.account_id}) in regions: ${(regions || []).join(', ')}`);
     }
-    const csvBuf = fs.readFileSync(path.join(tmpDir, files[0]));
+
+    const tailLines = [];
+    const recordLine = (chunk) => {
+      const text = stripAnsi(chunk.toString('utf8'));
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        tailLines.push(line);
+        if (tailLines.length > 25) tailLines.shift();
+        if (batchId && (line.includes('->') || /ERROR|CRITICAL|WARNING|Scanning|Completed|InvalidClientTokenId|AccessDenied|NoCredentials|ExpiredToken|AuthFailure|UnrecognizedClient/i.test(line))) {
+          appendBatchLog(batchId, line.slice(0, 260));
+        }
+      }
+    };
+
+    const exitCode = await new Promise((resolve, reject) => {
+      const child = spawn(prowlerStatus.bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        reject(new Error('Prowler scan timed out after 30 minutes.'));
+      }, 1000 * 60 * 30);
+
+      child.stdout.on('data', recordLine);
+      child.stderr.on('data', recordLine);
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve(code ?? 0);
+      });
+    });
+
+    const csvFiles = findCsvFilesRecursive(tmpDir);
+    if (csvFiles.length === 0) {
+      const errTail = tailLines.slice(-6).join(' | ') || `exit code ${exitCode}`;
+      throw new Error(`Prowler exited with code ${exitCode} without generating a CSV report: ${errTail}`);
+    }
+
+    if (exitCode !== 0 && exitCode !== 3 && batchId) {
+      appendBatchLog(batchId, `Warning: Prowler exited with code ${exitCode}, but CSV report was generated and will be parsed.`);
+    }
+
+    // Parse the largest generated CSV file (in case multiple helper files exist)
+    csvFiles.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+    const csvBuf = fs.readFileSync(csvFiles[0]);
     const parsed = parseProwlerCsv(csvBuf);
+    if (batchId) {
+      appendBatchLog(batchId, `Parsed ${parsed.findings.length} FAIL finding(s) (${parsed.passedCount} PASS ignored) for ${account.account_name}.`);
+    }
     return parsed.findings;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -290,40 +374,24 @@ export function regenerateClientConsolidatedReport(clientId) {
   return res;
 }
 
-/**
- * Executes a scan batch over a list of account records, builds all XLSX + HTML + Consolidated reports,
- * and sends an Admin Acknowledgement Email if enabled.
- */
-export async function executeScanBatch({
+async function runBatchWorker({
+  batchId,
   name,
-  triggerType = 'MANUAL',
-  scheduleId = null,
-  triggeredBy = 'system',
-  targetScope = 'CUSTOM',
-  accountIds = [],
-  regionsOverride = null,
-  preferMode = 'AUTO', // 'LIVE' | 'DEMO' | 'AUTO'
-  sendAckEmail = true,
+  triggerType,
+  triggeredBy,
+  accounts,
+  regionsOverride,
+  preferMode,
+  sendAckEmail,
+  onComplete,
 }) {
-  const accounts = accountIds
-    .map((id) => db.prepare('SELECT * FROM aws_accounts WHERE id = ? AND is_active = 1').get(id))
-    .filter(Boolean);
-
-  if (accounts.length === 0) {
-    throw new Error('No active AWS accounts matched the scan target.');
-  }
-
-  const batchId = safeId('batch');
-  const startedAt = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO scan_batches (id, name, trigger_type, schedule_id, triggered_by, target_scope, total_accounts, completed_accounts, failed_accounts, status, started_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 'RUNNING', ?)`
-  ).run(batchId, name, triggerType, scheduleId, triggeredBy, targetScope, accounts.length, startedAt);
-
   const prowlerReady = preferMode !== 'DEMO' ? await isProwlerInstalled() : false;
+  appendBatchLog(batchId, `Started batch "${name}" across ${accounts.length} account(s) [mode=${preferMode}, prowlerReady=${prowlerReady}].`);
+
   const completedScans = [];
   const touchedClients = new Set();
   let failedCount = 0;
+  let lastError = '';
 
   for (const acc of accounts) {
     const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(acc.client_id);
@@ -334,6 +402,11 @@ export async function executeScanBatch({
         : parseJsonSafe(acc.regions, ['ap-south-1']);
     const scanStart = new Date().toISOString();
 
+    db.prepare(`UPDATE aws_accounts SET last_scan_status = 'RUNNING', updated_at = ? WHERE id = ?`).run(
+      scanStart,
+      acc.id
+    );
+
     try {
       let findings;
       let actualMode = 'DEMO';
@@ -343,10 +416,11 @@ export async function executeScanBatch({
         if (!prowlerReady) {
           throw new Error('Prowler CLI is not installed on this host. Switch mode to Demo or import a Prowler CSV.');
         }
-        findings = await runLiveProwlerCli(acc, accRegions);
+        findings = await runLiveProwlerCli(acc, accRegions, batchId);
         actualMode = 'LIVE';
         liveInv = true;
       } else {
+        appendBatchLog(batchId, `Running Demo simulation for ${acc.account_name} (${acc.account_id})...`);
         findings = generateDemoFindings({
           accountId: acc.account_id,
           regions: accRegions,
@@ -370,8 +444,16 @@ export async function executeScanBatch({
 
       completedScans.push(scan);
       touchedClients.add(client.id);
+      appendBatchLog(batchId, `Completed ${acc.account_name} (${acc.account_id}) — ${scan.critical_count} Critical, ${scan.high_count} High, Score ${scan.security_score}%.`);
+      db.prepare(`UPDATE scan_batches SET completed_accounts = ?, failed_accounts = ? WHERE id = ?`).run(
+        completedScans.length,
+        failedCount,
+        batchId
+      );
     } catch (err) {
       failedCount++;
+      lastError = err.message;
+      appendBatchLog(batchId, `FAILED ${acc.account_name} (${acc.account_id}): ${err.message}`);
       const failScanId = safeId('scan');
       db.prepare(
         `INSERT INTO scans (id, batch_id, client_id, account_db_id, account_id, account_name, auth_method, regions, mode, status, error_message, triggered_by, started_at, completed_at)
@@ -395,6 +477,11 @@ export async function executeScanBatch({
         new Date().toISOString(),
         acc.id
       );
+      db.prepare(`UPDATE scan_batches SET completed_accounts = ?, failed_accounts = ? WHERE id = ?`).run(
+        completedScans.length,
+        failedCount,
+        batchId
+      );
     }
   }
 
@@ -408,6 +495,8 @@ export async function executeScanBatch({
   db.prepare(
     `UPDATE scan_batches SET completed_accounts = ?, failed_accounts = ?, status = ?, completed_at = ? WHERE id = ?`
   ).run(completedScans.length, failedCount, batchStatus, completedAt, batchId);
+
+  appendBatchLog(batchId, `Batch finished with status ${batchStatus} (${completedScans.length}/${accounts.length} succeeded).`);
 
   const batch = db.prepare('SELECT * FROM scan_batches WHERE id = ?').get(batchId);
   const notif = getNotificationSettings();
@@ -428,5 +517,112 @@ export async function executeScanBatch({
   }
 
   logAudit(triggeredBy, 'SCAN_BATCH_COMPLETED', 'scan_batch', batchId, `${name} (${completedScans.length}/${accounts.length} ok)`);
-  return { batch, scans: completedScans, prowlerInstalled: prowlerReady };
+  if (typeof onComplete === 'function') {
+    await onComplete({ batch, scans: completedScans, prowlerInstalled: prowlerReady, lastError });
+  }
+  return { batch, scans: completedScans, prowlerInstalled: prowlerReady, lastError };
+}
+
+function createBatchRecord({ name, triggerType, scheduleId, triggeredBy, targetScope, accounts }) {
+  const batchId = safeId('batch');
+  const startedAt = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO scan_batches (id, name, trigger_type, schedule_id, triggered_by, target_scope, total_accounts, completed_accounts, failed_accounts, status, progress_log, started_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 'RUNNING', '', ?)`
+  ).run(batchId, name, triggerType, scheduleId, triggeredBy, targetScope, accounts.length, startedAt);
+  for (const acc of accounts) {
+    db.prepare(`UPDATE aws_accounts SET last_scan_status = 'RUNNING', updated_at = ? WHERE id = ?`).run(startedAt, acc.id);
+  }
+  return batchId;
+}
+
+/**
+ * Starts a scan batch asynchronously and returns immediately (prevents HTTP 504 timeouts!).
+ */
+export function startScanBatchAsync({
+  name,
+  triggerType = 'MANUAL',
+  scheduleId = null,
+  triggeredBy = 'system',
+  targetScope = 'CUSTOM',
+  accountIds = [],
+  regionsOverride = null,
+  preferMode = 'AUTO',
+  sendAckEmail = true,
+  onComplete = null,
+}) {
+  const accounts = accountIds
+    .map((id) => db.prepare('SELECT * FROM aws_accounts WHERE id = ? AND is_active = 1').get(id))
+    .filter(Boolean);
+
+  if (accounts.length === 0) {
+    throw new Error('No active AWS accounts matched the scan target.');
+  }
+
+  const batchId = createBatchRecord({ name, triggerType, scheduleId, triggeredBy, targetScope, accounts });
+  const batch = db.prepare('SELECT * FROM scan_batches WHERE id = ?').get(batchId);
+
+  // Fire-and-forget safely in background
+  setImmediate(() => {
+    runBatchWorker({
+      batchId,
+      name,
+      triggerType,
+      triggeredBy,
+      accounts,
+      regionsOverride,
+      preferMode,
+      sendAckEmail,
+      onComplete,
+    }).catch((err) => {
+      appendBatchLog(batchId, `FATAL WORKER ERROR: ${err.message}`);
+      db.prepare(`UPDATE scan_batches SET status = 'FAILED', completed_at = ? WHERE id = ?`).run(
+        new Date().toISOString(),
+        batchId
+      );
+      for (const acc of accounts) {
+        db.prepare(`UPDATE aws_accounts SET last_scan_status = 'FAILED', updated_at = ? WHERE id = ?`).run(
+          new Date().toISOString(),
+          acc.id
+        );
+      }
+    });
+  });
+
+  return { batch, account_ids: accounts.map((a) => a.id), async: true };
+}
+
+/**
+ * Executes a scan batch synchronously (used by background cron scheduler).
+ */
+export async function executeScanBatch({
+  name,
+  triggerType = 'MANUAL',
+  scheduleId = null,
+  triggeredBy = 'system',
+  targetScope = 'CUSTOM',
+  accountIds = [],
+  regionsOverride = null,
+  preferMode = 'AUTO',
+  sendAckEmail = true,
+}) {
+  const accounts = accountIds
+    .map((id) => db.prepare('SELECT * FROM aws_accounts WHERE id = ? AND is_active = 1').get(id))
+    .filter(Boolean);
+
+  if (accounts.length === 0) {
+    throw new Error('No active AWS accounts matched the scan target.');
+  }
+
+  const batchId = createBatchRecord({ name, triggerType, scheduleId, triggeredBy, targetScope, accounts });
+  return runBatchWorker({
+    batchId,
+    name,
+    triggerType,
+    triggeredBy,
+    accounts,
+    regionsOverride,
+    preferMode,
+    sendAckEmail,
+  });
 }

@@ -18,6 +18,7 @@ import { AWS_REGIONS, AUTH_METHODS, ROLES } from '../constants.js';
 import { parseProwlerCsv } from '../reports/csvParser.js';
 import {
   getProwlerStatus,
+  startScanBatchAsync,
   executeScanBatch,
   saveScanAndGenerateReports,
   regenerateClientConsolidatedReport,
@@ -600,14 +601,14 @@ router.delete('/accounts/:id', requireAuth, requireRole(ROLES.ADMIN), (req, res)
   res.json({ success: true });
 });
 
-// --- Scanning & CSV Import ---
-router.post('/scans/run', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), async (req, res) => {
+// --- Scanning & CSV Import (Non-blocking 202 Accepted to prevent 504 Gateway Timeouts) ---
+router.post('/scans/run', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), (req, res) => {
   try {
     const { account_ids = [], regions_override = null, mode = 'AUTO', batch_name = '', send_ack_email = true } = req.body || {};
     if (!Array.isArray(account_ids) || account_ids.length === 0) {
       return res.status(400).json({ error: 'Select at least one account to scan.' });
     }
-    const result = await executeScanBatch({
+    const result = startScanBatchAsync({
       name: batch_name || `Manual Scan (${account_ids.length} account${account_ids.length > 1 ? 's' : ''})`,
       triggerType: 'MANUAL',
       triggeredBy: req.user.email,
@@ -617,19 +618,19 @@ router.post('/scans/run', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), 
       preferMode: mode,
       sendAckEmail: Boolean(send_ack_email),
     });
-    res.json(result);
+    res.status(202).json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(400).json({ error: err.message });
   }
 });
 
-router.post('/scans/run-client/:clientId', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), async (req, res) => {
+router.post('/scans/run-client/:clientId', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), (req, res) => {
   try {
     const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(req.params.clientId);
     if (!client) return res.status(404).json({ error: 'Client not found.' });
     const accounts = db.prepare('SELECT id FROM aws_accounts WHERE client_id = ? AND is_active = 1').all(client.id);
     if (accounts.length === 0) return res.status(400).json({ error: 'No active accounts under this client.' });
-    const result = await executeScanBatch({
+    const result = startScanBatchAsync({
       name: `${client.name} Full Client Scan`,
       triggerType: 'MANUAL',
       triggeredBy: req.user.email,
@@ -638,17 +639,17 @@ router.post('/scans/run-client/:clientId', requireAuth, requireRole(ROLES.ADMIN,
       preferMode: req.body?.mode || 'AUTO',
       sendAckEmail: req.body?.send_ack_email !== false,
     });
-    res.json(result);
+    res.status(202).json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(400).json({ error: err.message });
   }
 });
 
-router.post('/scans/run-all', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), async (req, res) => {
+router.post('/scans/run-all', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), (req, res) => {
   try {
     const accounts = db.prepare('SELECT id FROM aws_accounts WHERE is_active = 1').all();
     if (accounts.length === 0) return res.status(400).json({ error: 'No active accounts configured.' });
-    const result = await executeScanBatch({
+    const result = startScanBatchAsync({
       name: 'All Clients Consolidated Scan',
       triggerType: 'MANUAL',
       triggeredBy: req.user.email,
@@ -657,10 +658,17 @@ router.post('/scans/run-all', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYS
       preferMode: req.body?.mode || 'AUTO',
       sendAckEmail: req.body?.send_ack_email !== false,
     });
-    res.json(result);
+    res.status(202).json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(400).json({ error: err.message });
   }
+});
+
+router.get('/scans/batches/:id', requireAuth, (req, res) => {
+  const batch = db.prepare('SELECT * FROM scan_batches WHERE id = ?').get(req.params.id);
+  if (!batch) return res.status(404).json({ error: 'Scan batch not found.' });
+  const scans = db.prepare('SELECT * FROM scans WHERE batch_id = ? ORDER BY started_at DESC').all(batch.id);
+  res.json({ batch, scans });
 });
 
 router.post('/scans/import-csv', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), upload.single('file'), async (req, res) => {
@@ -1295,129 +1303,142 @@ router.post('/validation-requests', requireAuth, requireRole(ROLES.ADMIN, ROLES.
   });
 });
 
-router.post('/validation-requests/:id/rerun', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+router.post('/validation-requests/:id/rerun', requireAuth, requireRole(ROLES.ADMIN), (req, res) => {
   const vr = db.prepare('SELECT * FROM validation_requests WHERE id = ?').get(req.params.id);
   if (!vr) return res.status(404).json({ error: 'Validation request not found.' });
   const mode = req.body?.mode || 'AUTO';
   const adminNote = String(req.body?.admin_note || '').trim();
   const findingKeys = parseJsonSafe(vr.finding_keys, []);
+  const adminEmail = req.user.email;
 
   db.prepare(`UPDATE validation_requests SET status = 'RUNNING', reviewed_by = ?, admin_note = ? WHERE id = ?`).run(
-    req.user.email,
+    adminEmail,
     adminNote,
     vr.id
   );
 
   try {
-    const batchRes = await executeScanBatch({
+    const started = startScanBatchAsync({
       name: `[Validation Rerun] ${vr.account_name} (${vr.account_id})`,
       triggerType: 'MANUAL',
-      triggeredBy: req.user.email,
+      triggeredBy: adminEmail,
       targetScope: `VALIDATION:${vr.id}`,
       accountIds: [vr.account_db_id],
       preferMode: mode,
       sendAckEmail: false,
+      onComplete: async ({ scans, lastError }) => {
+        const newScan = scans[0];
+        const now = new Date().toISOString();
+        if (!newScan) {
+          db.prepare(`UPDATE validation_requests SET status = 'PENDING', admin_note = ? WHERE id = ?`).run(
+            `Rerun failed: ${lastError || 'Scan failed to complete.'}`,
+            vr.id
+          );
+          createNotification({
+            userId: vr.requested_by_user_id,
+            targetRole: ROLES.ADMIN,
+            title: `Validation Rerun Failed: ${vr.account_name}`,
+            message: `Error: ${lastError || 'Scan failed to produce results. Check Scan Batch Log.'}`,
+            type: 'VALIDATION_REJECTED',
+            entityType: 'validation_request',
+            entityId: vr.id,
+          });
+          return;
+        }
+
+        const newFindings = db.prepare(`SELECT * FROM findings WHERE scan_id = ? AND status = 'FAIL'`).all(newScan.id);
+        const failingKeySet = new Set(newFindings.map((f) => makeFindingKey(f)));
+
+        const validationResults = [];
+        let verifiedFixedCount = 0;
+        let stillFailingCount = 0;
+
+        for (const fk of findingKeys) {
+          const tr = db.prepare('SELECT * FROM finding_remediation WHERE account_db_id = ? AND finding_key = ?').get(vr.account_db_id, fk);
+          const isStillFailing = failingKeySet.has(fk);
+          const outcome = isStillFailing ? 'STILL_FAILING' : 'VERIFIED_FIXED';
+          if (isStillFailing) stillFailingCount++;
+          else verifiedFixedCount++;
+
+          db.prepare(
+            `UPDATE finding_remediation SET status = ?, last_verified_scan_id = ?, last_verified_at = ?, updated_at = ?
+             WHERE account_db_id = ? AND finding_key = ?`
+          ).run(outcome, newScan.id, now, now, vr.account_db_id, fk);
+
+          validationResults.push({
+            finding_key: fk,
+            service_name: tr?.service_name || fk.split('::')[0] || '',
+            check_title: tr?.check_title || fk.split('::')[1] || '',
+            severity: tr?.severity || 'MEDIUM',
+            resource_uid: tr?.resource_uid || fk.split('::')[2] || '',
+            region: tr?.region || fk.split('::')[3] || '',
+            result: outcome,
+          });
+        }
+
+        db.prepare(
+          `UPDATE validation_requests SET
+            status = 'COMPLETED', rerun_scan_id = ?, verified_fixed_count = ?, still_failing_count = ?,
+            validation_results = ?, completed_at = ?
+           WHERE id = ?`
+        ).run(newScan.id, verifiedFixedCount, stillFailingCount, JSON.stringify(validationResults), now, vr.id);
+
+        createNotification({
+          userId: vr.requested_by_user_id,
+          targetRole: ROLES.ANALYST,
+          title: `Validation Completed: ${vr.account_name}`,
+          message: `Admin reran the scan (${newScan.mode}). Results: ${verifiedFixedCount} Verified Fixed · ${stillFailingCount} Still Failing. Ready for your validation.`,
+          type: 'VALIDATION_COMPLETED',
+          entityType: 'validation_request',
+          entityId: vr.id,
+        });
+
+        await sendEmailNotification({
+          subject: `[Shellkode Security Audit] Validation Rerun Completed — ${vr.account_name} (${verifiedFixedCount} Fixed, ${stillFailingCount} Still Failing)`,
+          recipientsOverride: vr.requested_by_email,
+          textBody: [
+            `Hello ${vr.requested_by_name},`,
+            `Admin (${adminEmail}) has completed the requested re-scan on ${vr.account_name} (${vr.account_id}) [mode: ${newScan.mode}].`,
+            `Verified Fixed: ${verifiedFixedCount}`,
+            `Still Failing: ${stillFailingCount}`,
+            adminNote ? `Admin Note: ${adminNote}` : '',
+            `Please open Shellkode Security Audit -> Remediation Tracker to validate the results.`,
+          ].filter(Boolean).join('\n'),
+          htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;margin:0 auto;">
+            <div style="background:#0f172a;color:#fff;padding:18px 22px;border-radius:10px 10px 0 0;">
+              <h3 style="margin:0;">Validation Rerun Completed — ${vr.account_name}</h3>
+              <p style="margin:4px 0 0;font-size:12px;color:#cbd5e1;">AWS Account: ${vr.account_id} · Mode: ${newScan.mode} · Reviewed by: ${adminEmail}</p>
+            </div>
+            <div style="border:1px solid #e2e8f0;border-top:none;padding:18px 22px;border-radius:0 0 10px 10px;background:#fff;">
+              <p><strong>Verified Fixed:</strong> <span style="color:#16a34a;">${verifiedFixedCount}</span> &nbsp;|&nbsp; <strong>Still Failing:</strong> <span style="color:#dc2626;">${stillFailingCount}</span></p>
+              ${adminNote ? `<p><strong>Admin Note:</strong> ${adminNote}</p>` : ''}
+              <p style="font-size:12px;color:#475569;">Sign in to <strong>Shellkode Security Audit → Remediation Tracker</strong> to inspect every validated finding and close completed items.</p>
+            </div>
+          </div>`,
+        });
+
+        logAudit(adminEmail, 'VALIDATION_RERUN_COMPLETED', 'validation_request', vr.id, `${verifiedFixedCount} fixed, ${stillFailingCount} still failing`);
+      },
     });
-
-    const newScan = batchRes.scans[0];
-    if (!newScan) {
-      throw new Error('Rerun scan failed to complete.');
-    }
-
-    // Compare requested finding_keys against new scan's failing findings
-    const newFindings = db.prepare(`SELECT * FROM findings WHERE scan_id = ? AND status = 'FAIL'`).all(newScan.id);
-    const failingKeySet = new Set(newFindings.map((f) => makeFindingKey(f)));
-    const now = new Date().toISOString();
-
-    const validationResults = [];
-    let verifiedFixedCount = 0;
-    let stillFailingCount = 0;
-
-    for (const fk of findingKeys) {
-      const tr = db.prepare('SELECT * FROM finding_remediation WHERE account_db_id = ? AND finding_key = ?').get(vr.account_db_id, fk);
-      const isStillFailing = failingKeySet.has(fk);
-      const outcome = isStillFailing ? 'STILL_FAILING' : 'VERIFIED_FIXED';
-      if (isStillFailing) stillFailingCount++;
-      else verifiedFixedCount++;
-
-      db.prepare(
-        `UPDATE finding_remediation SET status = ?, last_verified_scan_id = ?, last_verified_at = ?, updated_at = ?
-         WHERE account_db_id = ? AND finding_key = ?`
-      ).run(outcome, newScan.id, now, now, vr.account_db_id, fk);
-
-      validationResults.push({
-        finding_key: fk,
-        service_name: tr?.service_name || fk.split('::')[0] || '',
-        check_title: tr?.check_title || fk.split('::')[1] || '',
-        severity: tr?.severity || 'MEDIUM',
-        resource_uid: tr?.resource_uid || fk.split('::')[2] || '',
-        region: tr?.region || fk.split('::')[3] || '',
-        result: outcome,
-      });
-    }
-
-    db.prepare(
-      `UPDATE validation_requests SET
-        status = 'COMPLETED', rerun_scan_id = ?, verified_fixed_count = ?, still_failing_count = ?,
-        validation_results = ?, completed_at = ?
-       WHERE id = ?`
-    ).run(newScan.id, verifiedFixedCount, stillFailingCount, JSON.stringify(validationResults), now, vr.id);
-
-    // Notify the requesting Security Analyst in-app
-    createNotification({
-      userId: vr.requested_by_user_id,
-      targetRole: ROLES.ANALYST,
-      title: `Validation Completed: ${vr.account_name}`,
-      message: `Admin reran the scan (${newScan.mode}). Results: ${verifiedFixedCount} Verified Fixed · ${stillFailingCount} Still Failing. Ready for your validation.`,
-      type: 'VALIDATION_COMPLETED',
-      entityType: 'validation_request',
-      entityId: vr.id,
-    });
-
-    // Also log / send email notification directly to the analyst
-    await sendEmailNotification({
-      subject: `[Shellkode Security Audit] Validation Rerun Completed — ${vr.account_name} (${verifiedFixedCount} Fixed, ${stillFailingCount} Still Failing)`,
-      recipientsOverride: vr.requested_by_email,
-      textBody: [
-        `Hello ${vr.requested_by_name},`,
-        `Admin (${req.user.email}) has completed the requested re-scan on ${vr.account_name} (${vr.account_id}) [mode: ${newScan.mode}].`,
-        `Verified Fixed: ${verifiedFixedCount}`,
-        `Still Failing: ${stillFailingCount}`,
-        adminNote ? `Admin Note: ${adminNote}` : '',
-        `Please open Shellkode Security Audit -> Remediation Tracker to validate the results.`,
-      ].filter(Boolean).join('\n'),
-      htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;margin:0 auto;">
-        <div style="background:#0f172a;color:#fff;padding:18px 22px;border-radius:10px 10px 0 0;">
-          <h3 style="margin:0;">Validation Rerun Completed — ${vr.account_name}</h3>
-          <p style="margin:4px 0 0;font-size:12px;color:#cbd5e1;">AWS Account: ${vr.account_id} · Mode: ${newScan.mode} · Reviewed by: ${req.user.email}</p>
-        </div>
-        <div style="border:1px solid #e2e8f0;border-top:none;padding:18px 22px;border-radius:0 0 10px 10px;background:#fff;">
-          <p><strong>Verified Fixed:</strong> <span style="color:#16a34a;">${verifiedFixedCount}</span> &nbsp;|&nbsp; <strong>Still Failing:</strong> <span style="color:#dc2626;">${stillFailingCount}</span></p>
-          ${adminNote ? `<p><strong>Admin Note:</strong> ${adminNote}</p>` : ''}
-          <p style="font-size:12px;color:#475569;">Sign in to <strong>Shellkode Security Audit → Remediation Tracker</strong> to inspect every validated finding and close completed items.</p>
-        </div>
-      </div>`,
-    });
-
-    logAudit(req.user.email, 'VALIDATION_RERUN_COMPLETED', 'validation_request', vr.id, `${verifiedFixedCount} fixed, ${stillFailingCount} still failing`);
 
     const updated = db.prepare('SELECT * FROM validation_requests WHERE id = ?').get(vr.id);
     const client = db.prepare('SELECT name FROM clients WHERE id = ?').get(vr.client_id);
-    res.json({
+    res.status(202).json({
+      async: true,
+      batch: started.batch,
       request: {
         ...updated,
         client_name: client?.name || '',
         finding_keys: findingKeys,
-        validation_results: validationResults,
+        validation_results: parseJsonSafe(updated.validation_results, []),
       },
-      new_scan: newScan,
     });
   } catch (err) {
     db.prepare(`UPDATE validation_requests SET status = 'PENDING', admin_note = ? WHERE id = ?`).run(
       `Rerun failed: ${err.message}`,
       vr.id
     );
-    res.status(500).json({ error: err.message });
+    res.status(400).json({ error: err.message });
   }
 });
 

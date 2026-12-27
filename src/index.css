@@ -103,6 +103,28 @@ html.dark .recharts-tooltip-label { color: #f8fafc !important; font-weight: 700;
 .scrollbar-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
 html.dark .scrollbar-thin::-webkit-scrollbar-thumb { background: #334155; }
 
+/* Opaque Toast notifications (no bleed-through in Light or Dark mode) */
+.toast-error {
+  background-color: #fef2f2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+html.dark .toast-error {
+  background-color: #3b0d14;
+  border-color: #ef4444;
+  color: #fecaca;
+}
+.toast-success {
+  background-color: #0f172a;
+  border-color: #334155;
+  color: #f8fafc;
+}
+html.dark .toast-success {
+  background-color: #1e293b;
+  border-color: #6366f1;
+  color: #f8fafc;
+}
+
 /* Pure white brand pill for Shellkode logo (remains crisp in both Light & Dark themes) */
 .logo-pill {
   background-color: #ffffff !important;

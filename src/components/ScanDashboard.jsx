@@ -30,11 +30,12 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
   const [csvModal, setCsvModal] = useState({ open: false, account: null });
   const [csvFile, setCsvFile] = useState(null);
   const [uploadingCsv, setUploadingCsv] = useState(false);
+  const [logModal, setLogModal] = useState({ open: false, batch: null, scans: [] });
 
   const canScan = user.role === 'ADMIN' || user.role === 'ANALYST';
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [accRes, cliRes, scanRes] = await Promise.all([
         apiFetch('/api/accounts'),
@@ -45,15 +46,37 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
       setClients(cliRes.clients || []);
       setBatches(scanRes.batches || []);
     } catch (err) {
-      onNotify(err.message, 'error');
+      if (!silent) onNotify(err.message, 'error');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  // Auto-poll every 4s while any account or batch is RUNNING (eliminates 504 timeouts!)
+  const hasRunningJobs = useMemo(
+    () => batches.some((b) => b.status === 'RUNNING') || accounts.some((a) => a.last_scan_status === 'RUNNING'),
+    [batches, accounts]
+  );
+
+  useEffect(() => {
+    if (!hasRunningJobs) return;
+    const id = setInterval(() => load(true), 4000);
+    return () => clearInterval(id);
+  }, [hasRunningJobs]);
+
+  const openBatchLog = async (batch) => {
+    setLogModal({ open: true, batch, scans: [] });
+    try {
+      const res = await apiFetch(`/api/scans/batches/${batch.id}`);
+      setLogModal({ open: true, batch: res.batch, scans: res.scans || [] });
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -107,10 +130,14 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
         method: 'POST',
         body: { account_ids: accountIds, mode: scanMode, batch_name: label, send_ack_email: true },
       });
-      const ackMsg = res.batch?.ack_email_status ? ` · Ack mail: ${res.batch.ack_email_status}` : '';
-      onNotify(`Completed scan for ${res.batch?.completed_accounts}/${res.batch?.total_accounts} account(s)${ackMsg}`);
+      if (res.async) {
+        onNotify(`Scan started in background for ${accountIds.length} account(s). Status & logs update live every 4s.`);
+      } else {
+        const ackMsg = res.batch?.ack_email_status ? ` · Ack mail: ${res.batch.ack_email_status}` : '';
+        onNotify(`Completed scan for ${res.batch?.completed_accounts}/${res.batch?.total_accounts} account(s)${ackMsg}`);
+      }
       setSelectedIds(new Set());
-      await load();
+      await load(true);
     } catch (err) {
       onNotify(err.message, 'error');
     } finally {
@@ -131,8 +158,12 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
         method: 'POST',
         body: { mode: scanMode, send_ack_email: true },
       });
-      onNotify(`${client.name} scan completed (${res.batch?.completed_accounts} account(s)). Consolidated report updated!`);
-      await load();
+      onNotify(
+        res.async
+          ? `${client.name} scan started in background (${ids.length} account(s)). Live progress updates automatically.`
+          : `${client.name} scan completed (${res.batch?.completed_accounts} account(s)). Consolidated report updated!`
+      );
+      await load(true);
     } catch (err) {
       onNotify(err.message, 'error');
     } finally {
@@ -316,7 +347,7 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
                 </tr>
               ) : (
                 filtered.map((a) => {
-                  const busy = scanningIds.has(a.id);
+                  const busy = scanningIds.has(a.id) || a.last_scan_status === 'RUNNING';
                   return (
                     <tr key={a.id} className="hover:bg-slate-50/80 transition">
                       {canScan && (
@@ -446,13 +477,14 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
                 <th className="px-4 py-2.5">Admin Ack Email</th>
                 <th className="px-4 py-2.5">Triggered By</th>
                 <th className="px-4 py-2.5">Started</th>
+                <th className="px-4 py-2.5 text-right">Log</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {batches.length === 0 ? (
-                <tr><td colSpan="7" className="px-4 py-6 text-center text-slate-400">No scan batches yet.</td></tr>
+                <tr><td colSpan="8" className="px-4 py-6 text-center text-slate-400">No scan batches yet.</td></tr>
               ) : (
-                batches.slice(0, 8).map((b) => (
+                batches.slice(0, 12).map((b) => (
                   <tr key={b.id} className="hover:bg-slate-50">
                     <td className="px-4 py-2.5 font-semibold text-slate-900">{b.name}</td>
                     <td className="px-4 py-2.5"><span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] font-bold">{b.trigger_type}</span></td>
@@ -469,6 +501,14 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
                     </td>
                     <td className="px-4 py-2.5 text-slate-600">{b.triggered_by}</td>
                     <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">{formatDate(b.started_at)}</td>
+                    <td className="px-4 py-2.5 text-right">
+                      <button
+                        onClick={() => openBatchLog(b)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700"
+                      >
+                        <Terminal className="w-3 h-3" /> Log
+                      </button>
+                    </td>
                   </tr>
                 ))
               )}
@@ -476,6 +516,34 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
           </table>
         </div>
       </div>
+
+      {/* Live / Final Batch Log Modal */}
+      <Modal
+        open={logModal.open}
+        title={logModal.batch ? `Scan Log — ${logModal.batch.name}` : 'Scan Log'}
+        subtitle={logModal.batch ? `Status: ${logModal.batch.status} · Started: ${formatDate(logModal.batch.started_at)}` : ''}
+        onClose={() => setLogModal({ open: false, batch: null, scans: [] })}
+        maxWidth="max-w-3xl"
+      >
+        <div className="space-y-3 text-xs">
+          <div className="flex justify-end">
+            <button
+              onClick={() => logModal.batch && openBatchLog(logModal.batch)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 hover:bg-slate-100 font-semibold"
+            >
+              <RefreshCw className="w-3 h-3" /> Refresh Log
+            </button>
+          </div>
+          {logModal.scans?.filter((s) => s.error_message).map((s) => (
+            <div key={s.id} className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 font-mono text-[11px] whitespace-pre-wrap">
+              <strong>{s.account_name} ({s.account_id}):</strong> {s.error_message}
+            </div>
+          ))}
+          <pre className="p-3.5 rounded-xl bg-slate-950 text-emerald-300 font-mono text-[11px] leading-relaxed overflow-auto max-h-[420px] whitespace-pre-wrap border border-slate-800">
+            {logModal.batch?.progress_log || 'No log lines captured for this batch yet.'}
+          </pre>
+        </div>
+      </Modal>
 
       {/* Import Prowler CSV Modal */}
       <Modal

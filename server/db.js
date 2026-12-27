@@ -91,6 +91,7 @@ export function initSchema() {
       status TEXT NOT NULL DEFAULT 'RUNNING',
       ack_email_sent INTEGER NOT NULL DEFAULT 0,
       ack_email_status TEXT DEFAULT '',
+      progress_log TEXT DEFAULT '',
       started_at TEXT NOT NULL,
       completed_at TEXT
     );
@@ -268,6 +269,32 @@ export function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
     CREATE INDEX IF NOT EXISTS idx_notifications_role ON notifications(target_role);
   `);
+
+  // Safe schema migrations for existing SQLite databases
+  const batchCols = db.prepare(`PRAGMA table_info(scan_batches)`).all().map((c) => c.name);
+  if (!batchCols.includes('progress_log')) {
+    db.exec(`ALTER TABLE scan_batches ADD COLUMN progress_log TEXT DEFAULT ''`);
+  }
+}
+
+export function cleanupStuckJobs() {
+  const now = new Date().toISOString();
+  try {
+    db.prepare(
+      `UPDATE scan_batches SET status = 'FAILED', completed_at = ?, progress_log = COALESCE(progress_log, '') || '\n[SYSTEM] Interrupted by server restart.' WHERE status = 'RUNNING'`
+    ).run(now);
+    db.prepare(
+      `UPDATE scans SET status = 'FAILED', completed_at = ?, error_message = COALESCE(error_message, 'Interrupted by server restart') WHERE status IN ('RUNNING', 'QUEUED')`
+    ).run(now);
+    db.prepare(
+      `UPDATE aws_accounts SET last_scan_status = 'FAILED', updated_at = ? WHERE last_scan_status = 'RUNNING'`
+    ).run(now);
+    db.prepare(
+      `UPDATE validation_requests SET status = 'PENDING', admin_note = 'Previous rerun was interrupted by server restart. Please rerun.' WHERE status = 'RUNNING'`
+    ).run();
+  } catch {
+    // non-fatal
+  }
 }
 
 export function makeFindingKey(f) {

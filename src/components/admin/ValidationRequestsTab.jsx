@@ -10,21 +10,28 @@ export default function ValidationRequestsTab({ onNotify, onNotificationsChanged
   const [rejectModal, setRejectModal] = useState({ open: false, request: null, note: '' });
   const [busyId, setBusyId] = useState(null);
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await apiFetch('/api/validation-requests');
       setRequests(res.requests || []);
     } catch (err) {
-      onNotify(err.message, 'error');
+      if (!silent) onNotify(err.message, 'error');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    const running = requests.some((r) => r.status === 'RUNNING');
+    if (!running) return;
+    const id = setInterval(() => load(true), 4000);
+    return () => clearInterval(id);
+  }, [requests]);
 
   const executeRerun = async (e) => {
     e.preventDefault();
@@ -37,10 +44,14 @@ export default function ValidationRequestsTab({ onNotify, onNotificationsChanged
         method: 'POST',
         body: { mode: rerunModal.mode, admin_note: rerunModal.note },
       });
-      onNotify(
-        `Rerun completed for ${vr.account_name}: ${res.request.verified_fixed_count} Verified Fixed · ${res.request.still_failing_count} Still Failing. Analyst notified!`
-      );
-      await load();
+      if (res.async) {
+        onNotify(`Validation rerun started in background for ${vr.account_name}. Results & analyst notification will trigger automatically when finished.`);
+      } else {
+        onNotify(
+          `Rerun completed for ${vr.account_name}: ${res.request.verified_fixed_count} Verified Fixed · ${res.request.still_failing_count} Still Failing. Analyst notified!`
+        );
+      }
+      await load(true);
       if (onNotificationsChanged) onNotificationsChanged();
     } catch (err) {
       onNotify(err.message, 'error');

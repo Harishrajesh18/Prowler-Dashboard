@@ -230,10 +230,10 @@ export function Toast({ toast, onDismiss }) {
   const isErr = toast.type === 'error';
   return (
     <div className="fixed bottom-5 right-5 z-[60] max-w-sm">
-      <div className={`flex items-start gap-2.5 px-4 py-3 rounded-xl shadow-lg border text-sm font-medium ${isErr ? 'bg-red-50 border-red-200 text-red-800' : 'bg-slate-900 border-slate-700 text-white'}`}>
-        {isErr && <ShieldAlert className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />}
+      <div className={`flex items-start gap-2.5 px-4 py-3 rounded-xl shadow-2xl border text-sm font-medium ${isErr ? 'toast-error' : 'toast-success'}`}>
+        {isErr && <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />}
         <span className="flex-1 text-xs leading-relaxed">{toast.message}</span>
-        <button onClick={onDismiss} className="opacity-70 hover:opacity-100">
+        <button onClick={onDismiss} className="opacity-75 hover:opacity-100">
           <X className="w-3.5 h-3.5" />
         </button>
       </div>

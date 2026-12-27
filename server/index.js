@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PORT } from './config.js';
-import { initSchema } from './db.js';
+import { initSchema, cleanupStuckJobs } from './db.js';
 import { seedIfEmpty } from './seed.js';
 import { syncAllSchedules } from './services/scheduler.js';
 import { getProwlerStatus } from './services/scanner.js';
@@ -16,6 +16,7 @@ const distDir = path.join(__dirname, '..', 'dist');
 
 async function start() {
   initSchema();
+  cleanupStuckJobs();
   await seedIfEmpty();
   syncAllSchedules();
 
