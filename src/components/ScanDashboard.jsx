@@ -486,7 +486,14 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
               ) : (
                 batches.slice(0, 12).map((b) => (
                   <tr key={b.id} className="hover:bg-slate-50">
-                    <td className="px-4 py-2.5 font-semibold text-slate-900">{b.name}</td>
+                    <td className="px-4 py-2.5">
+                      <div className="font-semibold text-slate-900">{b.name}</div>
+                      {b.last_error && (
+                        <div className="mt-1 text-[11px] font-mono text-red-600 dark:text-red-400 break-words max-w-md">
+                          {b.last_error}
+                        </div>
+                      )}
+                    </td>
                     <td className="px-4 py-2.5"><span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] font-bold">{b.trigger_type}</span></td>
                     <td className="px-4 py-2.5">{b.completed_accounts}/{b.total_accounts}{b.failed_accounts > 0 ? ` (${b.failed_accounts} failed)` : ''}</td>
                     <td className="px-4 py-2.5"><StatusBadge status={b.status} /></td>

@@ -75,12 +75,20 @@ export function resolveAwsEnv(account) {
   const method = account.auth_method;
 
   if (method === 'IAM_USER') {
-    const accessKey = decryptSecret(account.access_key_id_enc);
-    const secretKey = decryptSecret(account.secret_access_key_enc);
-    if (accessKey && secretKey) {
-      env.AWS_ACCESS_KEY_ID = accessKey;
-      env.AWS_SECRET_ACCESS_KEY = secretKey;
+    const accessKey = decryptSecret(account.access_key_id_enc).trim();
+    const secretKey = decryptSecret(account.secret_access_key_enc).trim();
+    if (!accessKey || !secretKey) {
+      throw new Error(
+        `Missing or unreadable IAM User credentials for ${account.account_name} (${account.account_id}). Re-enter the AWS Access Key & Secret Key in Admin Portal (check that .master.key / PROWLER_MASTER_KEY has not changed).`
+      );
     }
+    delete env.AWS_SESSION_TOKEN;
+    delete env.AWS_PROFILE;
+    delete env.AWS_DEFAULT_PROFILE;
+    delete env.AWS_SHARED_CREDENTIALS_FILE;
+    env.AWS_EC2_METADATA_DISABLED = 'true';
+    env.AWS_ACCESS_KEY_ID = accessKey;
+    env.AWS_SECRET_ACCESS_KEY = secretKey;
     return { env, roleArn: null, externalId: null };
   }
 
@@ -88,10 +96,23 @@ export function resolveAwsEnv(account) {
     const profile = account.centralized_profile_id
       ? db.prepare('SELECT * FROM centralized_profiles WHERE id = ?').get(account.centralized_profile_id)
       : null;
-    if (profile) {
-      env.AWS_ACCESS_KEY_ID = decryptSecret(profile.access_key_id_enc);
-      env.AWS_SECRET_ACCESS_KEY = decryptSecret(profile.secret_access_key_enc);
+    if (!profile) {
+      throw new Error(`Centralized IAM User profile is missing for ${account.account_name} (${account.account_id}).`);
     }
+    const accessKey = decryptSecret(profile.access_key_id_enc).trim();
+    const secretKey = decryptSecret(profile.secret_access_key_enc).trim();
+    if (!accessKey || !secretKey) {
+      throw new Error(
+        `Missing or unreadable credentials in Centralized Profile "${profile.name}". Re-enter the keys in Admin Portal.`
+      );
+    }
+    delete env.AWS_SESSION_TOKEN;
+    delete env.AWS_PROFILE;
+    delete env.AWS_DEFAULT_PROFILE;
+    delete env.AWS_SHARED_CREDENTIALS_FILE;
+    env.AWS_EC2_METADATA_DISABLED = 'true';
+    env.AWS_ACCESS_KEY_ID = accessKey;
+    env.AWS_SECRET_ACCESS_KEY = secretKey;
     const roleArn =
       account.role_arn ||
       (profile?.default_role_name ? `arn:aws:iam::${account.account_id}:role/${profile.default_role_name}` : null);
@@ -153,8 +174,9 @@ async function runLiveProwlerCli(account, regions, batchId = null) {
     env.PYTHONUNBUFFERED = '1';
     env.NO_COLOR = '1';
     env.AWS_DEFAULT_REGION = (regions && regions[0]) || env.AWS_DEFAULT_REGION || 'us-east-1';
+    env.AWS_REGION = env.AWS_DEFAULT_REGION;
 
-    const args = ['aws', '-M', 'csv', '-o', tmpDir, '--no-banner', '--no-color', '--ignore-exit-code-3'];
+    const args = ['aws', '-M', 'csv', '-o', tmpDir, '--no-banner', '--no-color', '--ignore-exit-code-3', '--log-level', 'ERROR'];
     if (regions && regions.length > 0) {
       args.push('-f', ...regions);
     }
@@ -166,21 +188,41 @@ async function runLiveProwlerCli(account, regions, batchId = null) {
 
     if (batchId) {
       appendBatchLog(batchId, `Launching Prowler (${prowlerStatus.version || 'CLI'}) for ${account.account_name} (${account.account_id}) in regions: ${(regions || []).join(', ')}`);
+      appendBatchLog(batchId, `Auth method: ${account.auth_method}${roleArn ? ` (Role: ${roleArn})` : ''} | Key: ${env.AWS_ACCESS_KEY_ID ? `${env.AWS_ACCESS_KEY_ID.slice(0, 4)}...${env.AWS_ACCESS_KEY_ID.slice(-4)}` : 'default chain'}`);
     }
 
     const tailLines = [];
-    const recordLine = (chunk) => {
-      const text = stripAnsi(chunk.toString('utf8'));
-      for (const rawLine of text.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line) continue;
+    const createLineHandler = (streamName) => {
+      let leftover = '';
+      const pushLine = (rawLine) => {
+        const line = stripAnsi(rawLine).trim();
+        if (!line) return;
         tailLines.push(line);
-        if (tailLines.length > 25) tailLines.shift();
-        if (batchId && (line.includes('->') || /ERROR|CRITICAL|WARNING|Scanning|Completed|InvalidClientTokenId|AccessDenied|NoCredentials|ExpiredToken|AuthFailure|UnrecognizedClient/i.test(line))) {
-          appendBatchLog(batchId, line.slice(0, 260));
+        if (tailLines.length > 40) tailLines.shift();
+        const isImportant =
+          streamName === 'stderr' ||
+          line.includes('->') ||
+          /ERROR|CRITICAL|WARNING|Exception|Traceback|Scanning|Completed|InvalidClientTokenId|AccessDenied|NoCredentials|ExpiredToken|AuthFailure|UnrecognizedClient|SignatureDoesNotMatch|Could not connect|timed out|ValidationError|EndpointConnectionError/i.test(line);
+        if (batchId && isImportant) {
+          appendBatchLog(batchId, `[${streamName}] ${line.slice(0, 400)}`);
         }
-      }
+      };
+      return {
+        onData: (chunk) => {
+          leftover += chunk.toString('utf8');
+          const parts = leftover.split(/\r?\n/);
+          leftover = parts.pop() || '';
+          for (const part of parts) pushLine(part);
+        },
+        flush: () => {
+          if (leftover) pushLine(leftover);
+          leftover = '';
+        },
+      };
     };
+
+    const stdoutHandler = createLineHandler('stdout');
+    const stderrHandler = createLineHandler('stderr');
 
     const exitCode = await new Promise((resolve, reject) => {
       const child = spawn(prowlerStatus.bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -189,21 +231,23 @@ async function runLiveProwlerCli(account, regions, batchId = null) {
         reject(new Error('Prowler scan timed out after 30 minutes.'));
       }, 1000 * 60 * 30);
 
-      child.stdout.on('data', recordLine);
-      child.stderr.on('data', recordLine);
+      child.stdout.on('data', stdoutHandler.onData);
+      child.stderr.on('data', stderrHandler.onData);
       child.on('error', (err) => {
         clearTimeout(timer);
         reject(err);
       });
       child.on('close', (code) => {
         clearTimeout(timer);
+        stdoutHandler.flush();
+        stderrHandler.flush();
         resolve(code ?? 0);
       });
     });
 
     const csvFiles = findCsvFilesRecursive(tmpDir);
     if (csvFiles.length === 0) {
-      const errTail = tailLines.slice(-6).join(' | ') || `exit code ${exitCode}`;
+      const errTail = tailLines.slice(-10).join(' | ') || `exit code ${exitCode}`;
       throw new Error(`Prowler exited with code ${exitCode} without generating a CSV report: ${errTail}`);
     }
 

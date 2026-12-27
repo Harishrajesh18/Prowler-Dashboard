@@ -719,7 +719,15 @@ router.get('/scans', requireAuth, (req, res) => {
         regions: parseJsonSafe(s.regions, []),
       };
     });
-  const batches = db.prepare('SELECT * FROM scan_batches ORDER BY started_at DESC LIMIT 30').all();
+  const batches = db
+    .prepare('SELECT * FROM scan_batches ORDER BY started_at DESC LIMIT 30')
+    .all()
+    .map((b) => {
+      const errRow = db
+        .prepare(`SELECT error_message FROM scans WHERE batch_id = ? AND error_message IS NOT NULL AND error_message != '' ORDER BY started_at DESC LIMIT 1`)
+        .get(b.id);
+      return { ...b, last_error: errRow?.error_message || '' };
+    });
   res.json({ scans, batches });
 });
 
