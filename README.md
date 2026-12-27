@@ -44,10 +44,10 @@ The [Dockerfile](Dockerfile) pre-installs **Python 3 + Prowler CLI** at `/opt/pr
 
 Open `http://localhost:4000` in your browser.
 
-### Default Demo Credentials
+### Default Admin Login
 - **Admin**: `admin@prowlerhub.local` / `Admin@12345`
-- **Security Analyst**: `analyst@prowlerhub.local` / `Analyst@12345`
-- **Viewer**: `viewer@prowlerhub.local` / `Viewer@12345`
+
+Additional users (`Security Analyst`, `Viewer`, or extra `Admin` accounts) can be created and managed inside **Admin Portal → Users & Roles**.
 
 ## Live Prowler CLI vs Demo Mode
 
