@@ -1,10 +1,10 @@
 import React, { useState } from 'react';
-import { Shield, Lock, Mail, ArrowRight, Sun, Moon } from 'lucide-react';
+import { Lock, Mail, ArrowRight, Sun, Moon } from 'lucide-react';
 import { apiFetch, setToken } from '../lib/api.js';
 
 export default function LoginView({ onLogin, theme, onToggleTheme }) {
-  const [email, setEmail] = useState('admin@prowlerhub.local');
-  const [password, setPassword] = useState('Admin@12345');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -26,12 +26,6 @@ export default function LoginView({ onLogin, theme, onToggleTheme }) {
     }
   };
 
-  const fillDemo = (e, p) => {
-    setEmail(e);
-    setPassword(p);
-    setError('');
-  };
-
   return (
     <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4 relative overflow-hidden">
       {onToggleTheme && (
@@ -47,10 +41,10 @@ export default function LoginView({ onLogin, theme, onToggleTheme }) {
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_rgba(79,70,229,0.28),_transparent_60%)] pointer-events-none" />
       <div className="w-full max-w-md relative z-10">
         <div className="text-center mb-7">
-          <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-gradient-to-br from-indigo-500 to-blue-600 shadow-lg shadow-indigo-500/30 mb-4">
-            <Shield className="w-7 h-7 text-white" />
+          <div className="inline-flex items-center justify-center px-5 py-3 rounded-2xl bg-white shadow-lg shadow-sky-500/20 mb-4">
+            <img src="/shellkode-logo.png" alt="Shellkode" className="h-9 w-auto object-contain" />
           </div>
-          <h1 className="text-2xl font-extrabold text-white tracking-tight">Prowler Hub</h1>
+          <h1 className="text-2xl font-extrabold text-white tracking-tight">Shellkode Security Audit</h1>
           <p className="text-sm text-slate-400 mt-1">Multi-Client AWS Security Posture &amp; Automated Reporting</p>
         </div>
 
@@ -75,7 +69,7 @@ export default function LoginView({ onLogin, theme, onToggleTheme }) {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
-                  placeholder="admin@prowlerhub.local"
+                  placeholder="Enter your email address"
                 />
               </div>
             </div>
@@ -102,33 +96,6 @@ export default function LoginView({ onLogin, theme, onToggleTheme }) {
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
-
-          <div className="mt-6 pt-5 border-t border-slate-200">
-            <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500 mb-2.5">Quick-Fill Demo Roles</p>
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => fillDemo('admin@prowlerhub.local', 'Admin@12345')}
-                className="px-2 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-[11px] font-bold text-indigo-700 transition"
-              >
-                Admin
-              </button>
-              <button
-                type="button"
-                onClick={() => fillDemo('analyst@prowlerhub.local', 'Analyst@12345')}
-                className="px-2 py-2 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[11px] font-bold text-blue-700 transition"
-              >
-                Analyst
-              </button>
-              <button
-                type="button"
-                onClick={() => fillDemo('viewer@prowlerhub.local', 'Viewer@12345')}
-                className="px-2 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-bold text-slate-700 transition"
-              >
-                Viewer
-              </button>
-            </div>
-          </div>
         </div>
       </div>
     </div>

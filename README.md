@@ -1,4 +1,4 @@
-# Prowler Hub — Multi-Client AWS Security Posture Dashboard
+# Shellkode Security Audit — Multi-Client AWS Security Posture Dashboard
 
 Full-stack Prowler Scan, Reporting, Scheduling, and Admin Portal inside `Prowler-Module`.
 

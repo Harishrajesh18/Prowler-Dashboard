@@ -4,19 +4,21 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci --no-audit --no-fund
 COPY index.html vite.config.js ./
+COPY public ./public
 COPY src ./src
 RUN npm run build
 
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 
-# Install Python 3 + Prowler CLI into a dedicated venv using uv for fast, deterministic resolution
+# Install Python 3 + Prowler CLI into a dedicated venv using uv (without committing pip/uv cache)
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 python3-venv python3-pip ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/prowler-venv \
     && /opt/prowler-venv/bin/pip install --no-cache-dir --upgrade pip uv \
-    && /opt/prowler-venv/bin/uv pip install --python /opt/prowler-venv/bin/python prowler
+    && /opt/prowler-venv/bin/uv pip install --no-cache --python /opt/prowler-venv/bin/python prowler \
+    && rm -rf /root/.cache /tmp/*
 
 ENV NODE_ENV=production \
     PORT=4000 \

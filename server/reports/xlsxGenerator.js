@@ -41,7 +41,7 @@ function sanitizeSheetName(raw, usedNames) {
  */
 export async function generateXlsxReport({ scanId, accountId, accountName, clientName, findings }) {
   const workbook = new ExcelJS.Workbook();
-  workbook.creator = 'Prowler Hub Dashboard';
+  workbook.creator = 'Shellkode Security Audit';
   workbook.created = new Date();
 
   const failures = (findings || []).filter((f) => String(f.status || 'FAIL').toUpperCase() === 'FAIL');

@@ -104,7 +104,7 @@ export async function sendBatchAcknowledgementEmail(batch, completedScans) {
     .map((cid) => db.prepare('SELECT name FROM clients WHERE id = ?').get(cid)?.name || cid)
     .join(', ');
 
-  const subject = `[Prowler Hub] Scan Completed Acknowledgement — ${batch.name} (${totalCrit} Critical, ${totalHigh} High)`;
+  const subject = `[Shellkode Security Audit] Scan Completed Acknowledgement — ${batch.name} (${totalCrit} Critical, ${totalHigh} High)`;
 
   const rowsHtml = completedScans
     .map((s) => {

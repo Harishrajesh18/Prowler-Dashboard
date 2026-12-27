@@ -38,7 +38,7 @@ async function start() {
   }
 
   app.listen(PORT, () => {
-    console.log(`Prowler Hub server running at http://localhost:${PORT}`);
+    console.log(`Shellkode Security Audit server running at http://localhost:${PORT}`);
     // Pre-warm Prowler CLI detection in the background so UI status loads immediately
     getProwlerStatus(true)
       .then((s) => console.log(s.installed ? `Prowler CLI detected: ${s.version} (${s.bin})` : 'Prowler CLI not found'))
@@ -47,6 +47,6 @@ async function start() {
 }
 
 start().catch((err) => {
-  console.error('Failed to start Prowler Hub server:', err);
+  console.error('Failed to start Shellkode Security Audit server:', err);
   process.exit(1);
 });

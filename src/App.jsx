@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Shield,
   LayoutDashboard,
   Radar,
   Wrench,
@@ -166,7 +165,7 @@ export default function App() {
   if (checkingAuth) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm font-semibold text-slate-500">
-        Initializing Prowler Hub...
+        Initializing Shellkode Security Audit...
       </div>
     );
   }
@@ -190,11 +189,13 @@ export default function App() {
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-6">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-slate-900 to-indigo-700 flex items-center justify-center text-white shadow-sm">
-                <Shield className="w-5 h-5" />
-              </div>
+              <img
+                src="/shellkode-icon.png"
+                alt="Shellkode"
+                className="w-9 h-9 rounded-full object-contain shrink-0"
+              />
               <div className="leading-tight">
-                <div className="font-extrabold text-slate-900 text-sm tracking-tight">Prowler Hub</div>
+                <div className="font-extrabold text-slate-900 text-sm tracking-tight">Shellkode Security Audit</div>
                 <div className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">AWS Security Portal</div>
               </div>
             </div>

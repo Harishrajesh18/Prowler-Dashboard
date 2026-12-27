@@ -949,9 +949,9 @@ router.put('/admin/notifications', requireAuth, requireRole(ROLES.ADMIN), (req, 
 
 router.post('/admin/notifications/test', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
   const result = await sendEmailNotification({
-    subject: '[Prowler Hub] Test Acknowledgement Email',
+    subject: '[Shellkode Security Audit] Test Acknowledgement Email',
     textBody: `This is a test acknowledgement email triggered by ${req.user.email} at ${new Date().toISOString()}.`,
-    htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:8px;"><h3>Prowler Hub — Test Acknowledgement</h3><p>Triggered by <strong>${req.user.email}</strong> at ${new Date().toISOString()}.</p><p>Admin report completion acknowledgements will be delivered to this address.</p></div>`,
+    htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:8px;"><h3>Shellkode Security Audit — Test Acknowledgement</h3><p>Triggered by <strong>${req.user.email}</strong> at ${new Date().toISOString()}.</p><p>Admin report completion acknowledgements will be delivered to this address.</p></div>`,
     recipientsOverride: req.body?.recipients || null,
   });
   res.json(result);
@@ -1376,7 +1376,7 @@ router.post('/validation-requests/:id/rerun', requireAuth, requireRole(ROLES.ADM
 
     // Also log / send email notification directly to the analyst
     await sendEmailNotification({
-      subject: `[Prowler Hub] Validation Rerun Completed — ${vr.account_name} (${verifiedFixedCount} Fixed, ${stillFailingCount} Still Failing)`,
+      subject: `[Shellkode Security Audit] Validation Rerun Completed — ${vr.account_name} (${verifiedFixedCount} Fixed, ${stillFailingCount} Still Failing)`,
       recipientsOverride: vr.requested_by_email,
       textBody: [
         `Hello ${vr.requested_by_name},`,
@@ -1384,7 +1384,7 @@ router.post('/validation-requests/:id/rerun', requireAuth, requireRole(ROLES.ADM
         `Verified Fixed: ${verifiedFixedCount}`,
         `Still Failing: ${stillFailingCount}`,
         adminNote ? `Admin Note: ${adminNote}` : '',
-        `Please open Prowler Hub -> Remediation Tracker to validate the results.`,
+        `Please open Shellkode Security Audit -> Remediation Tracker to validate the results.`,
       ].filter(Boolean).join('\n'),
       htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;margin:0 auto;">
         <div style="background:#0f172a;color:#fff;padding:18px 22px;border-radius:10px 10px 0 0;">
@@ -1394,7 +1394,7 @@ router.post('/validation-requests/:id/rerun', requireAuth, requireRole(ROLES.ADM
         <div style="border:1px solid #e2e8f0;border-top:none;padding:18px 22px;border-radius:0 0 10px 10px;background:#fff;">
           <p><strong>Verified Fixed:</strong> <span style="color:#16a34a;">${verifiedFixedCount}</span> &nbsp;|&nbsp; <strong>Still Failing:</strong> <span style="color:#dc2626;">${stillFailingCount}</span></p>
           ${adminNote ? `<p><strong>Admin Note:</strong> ${adminNote}</p>` : ''}
-          <p style="font-size:12px;color:#475569;">Sign in to <strong>Prowler Hub → Remediation Tracker</strong> to inspect every validated finding and close completed items.</p>
+          <p style="font-size:12px;color:#475569;">Sign in to <strong>Shellkode Security Audit → Remediation Tracker</strong> to inspect every validated finding and close completed items.</p>
         </div>
       </div>`,
     });
