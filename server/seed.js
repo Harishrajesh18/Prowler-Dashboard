@@ -1,11 +1,37 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { db } from './db.js';
-import { encryptSecret, hashPassword, maskSecret } from './config.js';
+import { encryptSecret, hashPassword, maskSecret, REPORTS_DIR } from './config.js';
 import { generateDemoFindings } from './services/demoFindings.js';
 import { saveScanAndGenerateReports, regenerateClientConsolidatedReport } from './services/scanner.js';
 import { getNotificationSettings, sendBatchAcknowledgementEmail } from './services/mailer.js';
 import { getNextRunPreview } from './services/scheduler.js';
 
+export function removeLegacyDemoUnominda() {
+  try {
+    // Delete generated demo report files belonging to cli_unominda if present
+    const client = db.prepare(`SELECT consolidated_html_path FROM clients WHERE id = 'cli_unominda'`).get();
+    if (client?.consolidated_html_path) {
+      const full = path.join(REPORTS_DIR, path.basename(client.consolidated_html_path));
+      if (fs.existsSync(full)) fs.rmSync(full, { force: true });
+    }
+    const scans = db.prepare(`SELECT xlsx_path, html_path FROM scans WHERE client_id = 'cli_unominda'`).all();
+    for (const s of scans) {
+      for (const f of [s.xlsx_path, s.html_path]) {
+        if (!f) continue;
+        const full = path.join(REPORTS_DIR, path.basename(f));
+        if (fs.existsSync(full)) fs.rmSync(full, { force: true });
+      }
+    }
+    db.prepare(`DELETE FROM schedules WHERE id = 'sch_daily_uno' OR target_id = 'cli_unominda'`).run();
+    db.prepare(`DELETE FROM clients WHERE id = 'cli_unominda'`).run();
+  } catch {
+    // non-fatal
+  }
+}
+
 export async function seedIfEmpty() {
+  removeLegacyDemoUnominda();
   const userCount = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
   if (userCount > 0) return;
 
@@ -26,7 +52,6 @@ export async function seedIfEmpty() {
     `INSERT INTO clients (id, name, description, account_mode, contact_email, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   );
-  insertClient.run('cli_unominda', 'UNOMINDA', 'Automotive manufacturing & enterprise workloads', 'MULTI', 'secops@unominda-demo.local', now, now);
   insertClient.run('cli_apex', 'Apex FinTech', 'Regulated payments & core banking AWS estate', 'MULTI', 'security@apexfintech-demo.local', now, now);
   insertClient.run('cli_vertex', 'Vertex Retail', 'Single-account e-commerce storefront', 'SINGLE', 'cloud@vertexretail-demo.local', now, now);
 
@@ -61,41 +86,6 @@ export async function seedIfEmpty() {
   );
 
   const accounts = [
-    {
-      id: 'acc_uno_apps',
-      client_id: 'cli_unominda',
-      account_id: '826855379187',
-      account_name: 'Application Servers',
-      auth_method: 'CENTRALIZED_IAM_USER',
-      centralized_profile_id: 'prof_central_hub',
-      role_arn: 'arn:aws:iam::826855379187:role/ProwlerReadOnlyAuditRole',
-      external_id: 'prowler-hub-ext-2026',
-      regions: ['ap-south-1', 'ap-southeast-1', 'eu-central-1'],
-      environment: 'Production',
-    },
-    {
-      id: 'acc_uno_net',
-      client_id: 'cli_unominda',
-      account_id: '439603355108',
-      account_name: 'Networking Hub',
-      auth_method: 'CENTRALIZED_IAM_USER',
-      centralized_profile_id: 'prof_central_hub',
-      role_arn: 'arn:aws:iam::439603355108:role/ProwlerReadOnlyAuditRole',
-      external_id: 'prowler-hub-ext-2026',
-      regions: ['ap-south-1', 'eu-central-1'],
-      environment: 'Shared Services',
-    },
-    {
-      id: 'acc_uno_data',
-      client_id: 'cli_unominda',
-      account_id: '525499181991',
-      account_name: 'Minda-Datalake-042025',
-      auth_method: 'IAM_USER',
-      iam_username: 'prowler-datalake-ro',
-      access_key_id: 'AKIAEXAMPLEDATALAKE1',
-      regions: ['ap-south-1'],
-      environment: 'Production',
-    },
     {
       id: 'acc_apex_prod',
       client_id: 'cli_apex',
@@ -172,20 +162,6 @@ export async function seedIfEmpty() {
     now,
     now
   );
-  insertSched.run(
-    'sch_daily_uno',
-    'Daily UNOMINDA Critical Check',
-    'Daily automated posture scan across UNOMINDA production accounts',
-    'CLIENT',
-    'cli_unominda',
-    'DAILY',
-    '30 4 * * *',
-    1,
-    null,
-    getNextRunPreview('30 4 * * *'),
-    now,
-    now
-  );
 
   // 7. Seed Initial Completed Baseline Batch with real generated XLSX + HTML + Consolidated Client HTML
   const batchId = 'batch_baseline_001';
@@ -217,7 +193,7 @@ export async function seedIfEmpty() {
     completedScans.push(scan);
   }
 
-  for (const cid of ['cli_unominda', 'cli_apex', 'cli_vertex']) {
+  for (const cid of ['cli_apex', 'cli_vertex']) {
     regenerateClientConsolidatedReport(cid);
   }
 
