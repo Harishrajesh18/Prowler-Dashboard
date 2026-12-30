@@ -396,7 +396,7 @@ export default function SummaryDashboard({ onNotify, onOpenPreview }) {
                             <FileCode2 className="w-3.5 h-3.5" />
                           </button>
                         )}
-                        {a.consolidated_html_available && (
+                        {a.client_account_mode === 'MULTI' && a.consolidated_html_available && (
                           <button
                             onClick={() =>
                               onOpenPreview(

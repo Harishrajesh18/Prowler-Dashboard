@@ -368,6 +368,9 @@ router.put('/clients/:id', requireAuth, requireRole(ROLES.ADMIN), (req, res) => 
   db.prepare(
     `UPDATE clients SET name = ?, description = ?, account_mode = ?, contact_email = ?, updated_at = ? WHERE id = ?`
   ).run(name, description, account_mode, contact_email, now, existing.id);
+  if (account_mode !== existing.account_mode || name !== existing.name) {
+    regenerateClientConsolidatedReport(existing.id);
+  }
   logAudit(req.user.email, 'CLIENT_UPDATED', 'client', existing.id, `${name} (${account_mode})`);
   res.json({ client: db.prepare('SELECT * FROM clients WHERE id = ?').get(existing.id) });
 });
@@ -815,10 +818,18 @@ router.get('/reports/download/scan/:scanId/html', requireAuth, (req, res) => {
 });
 
 router.get('/reports/download/client/:clientId/consolidated', requireAuth, (req, res) => {
-  const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(req.params.clientId);
+  let client = db.prepare('SELECT * FROM clients WHERE id = ?').get(req.params.clientId);
   if (!client || !canAccessClient(req.user, client.id)) return res.status(404).json({ error: 'Client report not found.' });
+  const currentPath = client.consolidated_html_path || '';
+  const wrongFormat =
+    (client.account_mode === 'SINGLE' && currentPath.includes('Multi-Account_Security_Report')) ||
+    (client.account_mode === 'MULTI' && currentPath.includes('Single-Account_Report'));
+  if (wrongFormat || !currentPath) {
+    regenerateClientConsolidatedReport(client.id);
+    client = db.prepare('SELECT * FROM clients WHERE id = ?').get(client.id);
+  }
   const file = resolveReportFile(client.consolidated_html_path);
-  if (!file) return res.status(404).json({ error: 'Consolidated HTML report not generated yet.' });
+  if (!file) return res.status(404).json({ error: 'Client HTML report not generated yet.' });
   if (req.query.inline === '1') {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.sendFile(file.full);

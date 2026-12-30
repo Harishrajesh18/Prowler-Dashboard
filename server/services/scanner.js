@@ -397,7 +397,9 @@ export async function saveScanAndGenerateReports({
 }
 
 /**
- * Regenerates the Consolidated Multi-Account HTML Report for a client using each account's latest completed scan.
+ * Regenerates the client-level HTML report using each active account's latest completed scan:
+ * - SINGLE account mode -> Single-Account HTML format (no multi-account wrapper/dropdown)
+ * - MULTI account mode  -> Consolidated Multi-Account HTML format
  */
 export function regenerateClientConsolidatedReport(clientId) {
   const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(clientId);
@@ -421,18 +423,47 @@ export function regenerateClientConsolidatedReport(clientId) {
       accountId: acc.account_id,
       accountName: acc.account_name,
       authMethod: acc.auth_method,
+      regions: parseJsonSafe(latestScan.regions, parseJsonSafe(acc.regions, ['ap-south-1'])),
+      mode: latestScan.mode || 'LIVE',
+      scanId: latestScan.id,
       liveInventory: Boolean(latestScan.live_inventory),
       findings,
     });
   }
 
   const now = new Date().toISOString();
-  const res = generateMultiAccountHtml({
-    clientId: client.id,
-    clientName: client.name,
-    accountsWithScans,
-    generatedAt: now,
-  });
+  if (accountsWithScans.length === 0) {
+    db.prepare(
+      `UPDATE clients SET consolidated_html_path = NULL, consolidated_generated_at = NULL, updated_at = ? WHERE id = ?`
+    ).run(now, client.id);
+    return null;
+  }
+
+  let res;
+  if (client.account_mode === 'SINGLE') {
+    const entry = accountsWithScans[0];
+    const safeClient = String(client.name || 'client').replace(/[^a-z0-9_-]/gi, '_');
+    const safeAcc = String(entry.accountName || entry.accountId || 'account').replace(/[^a-z0-9_-]/gi, '_');
+    res = generateSingleAccountHtml({
+      scanId: entry.scanId,
+      clientName: client.name,
+      accountId: entry.accountId,
+      accountName: entry.accountName,
+      regions: entry.regions,
+      mode: entry.mode,
+      liveInventory: entry.liveInventory,
+      findings: entry.findings,
+      generatedAt: now,
+      outputFileName: `${safeClient}_${safeAcc}_${entry.accountId}_Single-Account_Report_${client.id}.html`,
+    });
+  } else {
+    res = generateMultiAccountHtml({
+      clientId: client.id,
+      clientName: client.name,
+      accountsWithScans,
+      generatedAt: now,
+    });
+  }
 
   db.prepare(
     `UPDATE clients SET consolidated_html_path = ?, consolidated_generated_at = ?, updated_at = ? WHERE id = ?`

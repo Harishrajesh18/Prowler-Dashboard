@@ -56,7 +56,7 @@ export default function ReportsHub({ onNotify, onOpenPreview }) {
 
         <h2 className="text-xs font-bold uppercase tracking-wide text-slate-500 mb-3 flex items-center gap-1.5">
           <Layers className="w-3.5 h-3.5 text-indigo-600" />
-          Consolidated Multi-Account HTML Reports (Per Client)
+          Client HTML Reports (Single-Account &amp; Multi-Account Formats)
         </h2>
 
         {loading && data.client_reports.length === 0 ? (
@@ -82,7 +82,9 @@ export default function ReportsHub({ onNotify, onOpenPreview }) {
                     <button
                       onClick={() =>
                         onOpenPreview(
-                          `${c.name} — Multi-Account Security Report`,
+                          c.account_mode === 'SINGLE'
+                            ? `${c.name} — Single-Account Security Report`
+                            : `${c.name} — Multi-Account Security Report`,
                           buildDownloadUrl(`/api/reports/download/client/${c.id}/consolidated`, true),
                           buildDownloadUrl(`/api/reports/download/client/${c.id}/consolidated`)
                         )
@@ -97,11 +99,15 @@ export default function ReportsHub({ onNotify, onOpenPreview }) {
                       className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      Download HTML
+                      {c.account_mode === 'SINGLE' ? 'Single HTML' : 'Multi HTML'}
                     </a>
                   </div>
                 ) : (
-                  <div className="text-[11px] text-amber-600 font-semibold">Run a client scan to generate consolidated report.</div>
+                  <div className="text-[11px] text-amber-600 font-semibold">
+                    {c.account_mode === 'SINGLE'
+                      ? 'Run a scan to generate the single-account HTML report.'
+                      : 'Run a client scan to generate the multi-account HTML report.'}
+                  </div>
                 )}
               </div>
             ))}

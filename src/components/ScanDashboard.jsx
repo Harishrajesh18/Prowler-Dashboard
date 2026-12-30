@@ -435,7 +435,7 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
                               <FileCode2 className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          {a.client_consolidated_html && (
+                          {a.client_account_mode === 'MULTI' && a.client_consolidated_html && (
                             <button
                               onClick={() =>
                                 onOpenPreview(

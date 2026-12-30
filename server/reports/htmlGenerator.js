@@ -241,7 +241,7 @@ function renderServiceDetailTable(svc) {
  * Generates the Single-Account HTML report matching the user's attached template:
  * "<CLIENT> — AWS Security Posture & Resource-Based Findings"
  */
-export function generateSingleAccountHtml({ scanId, clientName, accountId, accountName, regions, mode, liveInventory, findings, generatedAt }) {
+export function generateSingleAccountHtml({ scanId, clientName, accountId, accountName, regions, mode, liveInventory, findings, generatedAt, outputFileName = null }) {
   const data = buildAccountReportData(findings);
   const dateStr = String(generatedAt || new Date().toISOString()).slice(0, 10);
   const regionText = (regions && regions.length ? regions : data.regions).join(', ') || 'global';
@@ -362,7 +362,7 @@ export function generateSingleAccountHtml({ scanId, clientName, accountId, accou
 
   const safeClient = String(clientName || 'client').replace(/[^a-z0-9_-]/gi, '_');
   const safeAcc = String(accountName || accountId || 'account').replace(/[^a-z0-9_-]/gi, '_');
-  const fileName = `${safeClient}_${safeAcc}_${accountId}_${scanId}.html`;
+  const fileName = outputFileName || `${safeClient}_${safeAcc}_${accountId}_${scanId}.html`;
   const filePath = path.join(REPORTS_DIR, fileName);
   fs.writeFileSync(filePath, html, 'utf8');
   return { fileName, filePath, data };
