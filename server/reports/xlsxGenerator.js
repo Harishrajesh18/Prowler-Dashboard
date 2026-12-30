@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import path from 'node:path';
 import { REPORTS_DIR } from '../config.js';
 import { SEVERITY_ORDER } from '../constants.js';
+import { buildEnrichedEc2Model } from './ec2Model.js';
 
 const SEVERITY_STYLES = {
   CRITICAL: { argbBg: 'FFFF0000', argbFont: 'FFFFFFFF' }, // Red with white text (exact match)
@@ -39,12 +40,14 @@ function sanitizeSheetName(raw, usedNames) {
  *   globally sorted by severity (CRITICAL -> HIGH -> MEDIUM -> LOW) then SERVICE_NAME, with color-coded severity cells.
  * - Individual sheets per SERVICE_NAME (max 31 chars): CHECK_TITLE, SEVERITY, RESOURCE_UID, RISK, REMEDIATION_RECOMMENDATION_TEXT, REGION.
  */
-export async function generateXlsxReport({ scanId, accountId, accountName, clientName, findings }) {
+export async function generateXlsxReport({ scanId, accountId, accountName, clientName, findings, ec2Inventory = null }) {
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'Shellkode Security Audit';
   workbook.created = new Date();
 
   const failures = (findings || []).filter((f) => String(f.status || 'FAIL').toUpperCase() === 'FAIL');
+  const ec2Failures = failures.filter((f) => String(f.service_name || '').toLowerCase().trim() === 'ec2');
+  const ec2Model = ec2Failures.length > 0 ? buildEnrichedEc2Model(ec2Failures, ec2Inventory) : null;
 
   // Prepare Summary (deduplicated & globally sorted by severity then SERVICE_NAME)
   const seen = new Set();
@@ -122,6 +125,96 @@ export async function generateXlsxReport({ scanId, accountId, accountName, clien
   const detailHeaders = ['CHECK_TITLE', 'SEVERITY', 'RESOURCE_UID', 'RISK', 'REMEDIATION_RECOMMENDATION_TEXT', 'REGION'];
 
   for (const serviceName of sortedServices) {
+    if (serviceName.toLowerCase() === 'ec2' && ec2Model) {
+      const sheetName = sanitizeSheetName('ec2', usedSheetNames);
+      const ws = workbook.addWorksheet(sheetName);
+      const ec2Headers = [
+        'INSTANCE',
+        'INSTANCE_ID / NOTE',
+        'SEVERITY',
+        'EC2_FINDINGS',
+        'EBS_FINDINGS',
+        'SECURITY_GROUP_FINDINGS',
+        'OTHER_ASSOCIATED_FINDINGS',
+        'REMEDIATION_RECOMMENDATION_TEXT',
+        'REGION',
+      ];
+      const hdr = ws.addRow(ec2Headers);
+      hdr.eachCell((cell) => {
+        cell.font = { bold: true };
+        cell.border = THIN_BORDER;
+        cell.alignment = { wrapText: true, vertical: 'top' };
+      });
+
+      for (const r of [...ec2Model.instanceRows, ...ec2Model.unableToFetchRows]) {
+        const title = r.isInstanceRow ? r.displayTitle : (r.name || r.uid);
+        const sub = r.isInstanceRow
+          ? r.displaySubtitle
+          : `${r.subNote || 'Unable to fetch'} · ${r.region}`;
+        const row = ws.addRow([
+          title,
+          sub,
+          r.highestSev,
+          r.ec2Text || 'No direct findings',
+          r.ebsText || 'No findings',
+          r.sgText || 'No findings',
+          r.otherAssocText || 'No findings',
+          Array.from(r.recs).join('\n'),
+          r.region,
+        ]);
+        row.eachCell((cell, colNumber) => {
+          cell.border = THIN_BORDER;
+          cell.alignment = { wrapText: true, vertical: 'top' };
+          if (colNumber === 3 && SEVERITY_STYLES[r.highestSev]) {
+            const st = SEVERITY_STYLES[r.highestSev];
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: st.argbBg } };
+            cell.font = { color: { argb: st.argbFont } };
+          }
+        });
+      }
+
+      ec2Headers.forEach((_, idx) => {
+        ws.getColumn(idx + 1).width = idx === 8 ? 16 : 36;
+      });
+
+      if (ec2Model.ec2OthersRows.length > 0) {
+        const othersSheetName = sanitizeSheetName('EC2-Others', usedSheetNames);
+        const ows = workbook.addWorksheet(othersSheetName);
+        const othersHeaders = ['RESOURCE', 'ASSOCIATION_STATUS', 'SEVERITY', 'FINDINGS', 'REMEDIATION_RECOMMENDATION_TEXT', 'REGION'];
+        const ohdr = ows.addRow(othersHeaders);
+        ohdr.eachCell((cell) => {
+          cell.font = { bold: true };
+          cell.border = THIN_BORDER;
+          cell.alignment = { wrapText: true, vertical: 'top' };
+        });
+
+        for (const r of ec2Model.ec2OthersRows) {
+          const row = ows.addRow([
+            r.name || r.uid,
+            'Unassociated to Instance',
+            r.highestSev,
+            r.findings.join('\n'),
+            Array.from(r.recs).join('\n'),
+            r.region,
+          ]);
+          row.eachCell((cell, colNumber) => {
+            cell.border = THIN_BORDER;
+            cell.alignment = { wrapText: true, vertical: 'top' };
+            if (colNumber === 3 && SEVERITY_STYLES[r.highestSev]) {
+              const st = SEVERITY_STYLES[r.highestSev];
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: st.argbBg } };
+              cell.font = { color: { argb: st.argbFont } };
+            }
+          });
+        }
+
+        othersHeaders.forEach((_, idx) => {
+          ows.getColumn(idx + 1).width = idx === 5 ? 16 : 36;
+        });
+      }
+      continue;
+    }
+
     const sheetName = sanitizeSheetName(serviceName, usedSheetNames);
     const ws = workbook.addWorksheet(sheetName);
     const hdr = ws.addRow(detailHeaders);

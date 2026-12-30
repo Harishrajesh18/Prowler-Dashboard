@@ -3,6 +3,7 @@ import path from 'node:path';
 import { REPORTS_DIR } from '../config.js';
 import { SEVERITY_ORDER } from '../constants.js';
 import { formatServiceLabel, enrichFinding, extractResourceName } from './knowledgeBase.js';
+import { buildEnrichedEc2Model } from './ec2Model.js';
 
 function esc(val) {
   return String(val ?? '')
@@ -62,24 +63,38 @@ const REPORT_CSS = `
 
 /**
  * Computes resource-grouped metrics and service tables for one account's findings.
+ * Uses enriched EC2 instance/resource inventory when available without double-counting shared resources.
  */
-export function buildAccountReportData(findings = []) {
+export function buildAccountReportData(findings = [], ec2Inventory = null) {
   const failures = findings.filter((f) => String(f.status || 'FAIL').toUpperCase() === 'FAIL');
+  const ec2Failures = [];
+  const otherFailures = [];
+
+  for (const raw of failures) {
+    const svc = String(raw.service_name || 'other').toLowerCase().trim();
+    if (svc === 'ec2') ec2Failures.push(raw);
+    else otherFailures.push(raw);
+  }
+
   const svcMap = new Map(); // service_name -> Map(resourceKey -> resourceObj)
   const regionSet = new Set();
   const openSgResources = new Set();
 
   for (const raw of failures) {
+    const region = String(raw.region || 'global').trim();
+    if (region && region !== 'global') regionSet.add(region);
+  }
+
+  for (const raw of otherFailures) {
     const svc = String(raw.service_name || 'other').toLowerCase().trim();
     const sev = String(raw.severity || 'LOW').toUpperCase();
     const region = String(raw.region || 'global').trim();
-    if (region && region !== 'global') regionSet.add(region);
 
     const uid = String(raw.resource_uid || `${svc}-account`).trim();
     const name = extractResourceName(uid, raw.resource_name);
     const enriched = enrichFinding(raw);
 
-    if (/0\.0\.0\.0\/0|::\/0/i.test(String(raw.check_title || '')) && (svc === 'ec2' || svc === 'vpc')) {
+    if (/0\.0\.0\.0\/0|::\/0/i.test(String(raw.check_title || '')) && svc === 'vpc') {
       openSgResources.add(uid);
     }
 
@@ -95,9 +110,6 @@ export function buildAccountReportData(findings = []) {
         highestSev: sev,
         sevOrder: SEVERITY_ORDER[sev] || 99,
         findings: [],
-        ec2Findings: [],
-        ebsFindings: [],
-        sgFindings: [],
         recs: new Set(),
         costs: new Set(),
         infras: new Set(),
@@ -110,11 +122,6 @@ export function buildAccountReportData(findings = []) {
     }
     const line = `[${sev}] ${uid}: ${raw.check_title}`;
     r.findings.push(line);
-    if (svc === 'ec2') {
-      if (/ebs|volume|snapshot/i.test(raw.check_title)) r.ebsFindings.push(line);
-      else if (/security group|ingress|port|0\.0\.0\.0/i.test(raw.check_title)) r.sgFindings.push(line);
-      else r.ec2Findings.push(line);
-    }
     r.recs.add(`• ${enriched.remediation_text}`);
     r.costs.add(enriched.cost_impact);
     r.infras.add(enriched.infra_impact);
@@ -128,6 +135,58 @@ export function buildAccountReportData(findings = []) {
   let totalM = 0;
   let totalL = 0;
   const resourceCountsBySev = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
+
+  // Process EC2 via enriched EC2 model (instances + attached resources + EC2-Others + Unable to fetch)
+  if (ec2Failures.length > 0) {
+    const ec2Model = buildEnrichedEc2Model(ec2Failures, ec2Inventory);
+    for (const sgUid of ec2Model.openSgResources) openSgResources.add(sgUid);
+
+    // Count unique EC2 resources & severities (NO double-counting for shared SGs/volumes!)
+    const ec2MainResourceCount = ec2Model.instanceRows.length + ec2Model.unableToFetchRows.length;
+    const ec2OthersResourceCount = ec2Model.ec2OthersRows.length;
+
+    for (const [resKey, sev] of ec2Model.resourceSevMap.entries()) {
+      totalResources++;
+      resourceCountsBySev[sev] = (resourceCountsBySev[sev] || 0) + 1;
+      if (sev !== 'CRITICAL' && sev !== 'HIGH') {
+        clearResources++;
+      }
+    }
+
+    totalC += ec2Model.sevTotals.CRITICAL;
+    totalH += ec2Model.sevTotals.HIGH;
+    totalM += ec2Model.sevTotals.MEDIUM;
+    totalL += ec2Model.sevTotals.LOW;
+
+    if (ec2MainResourceCount > 0) {
+      services.push({
+        key: 'ec2',
+        label: 'EC2',
+        resources: [...ec2Model.instanceRows, ...ec2Model.unableToFetchRows],
+        hasOtherAssocColumn: ec2Model.hasOtherAssocColumn,
+        resourceCount: ec2MainResourceCount,
+        findingCount: ec2Model.ec2MainFindingCount,
+        critical: ec2Model.ec2MainSev.CRITICAL,
+        high: ec2Model.ec2MainSev.HIGH,
+        medium: ec2Model.ec2MainSev.MEDIUM,
+        low: ec2Model.ec2MainSev.LOW,
+      });
+    }
+
+    if (ec2OthersResourceCount > 0) {
+      services.push({
+        key: 'ec2-others',
+        label: 'EC2-Others',
+        resources: ec2Model.ec2OthersRows,
+        resourceCount: ec2OthersResourceCount,
+        findingCount: ec2Model.ec2OthersFindingCount,
+        critical: ec2Model.ec2OthersSev.CRITICAL,
+        high: ec2Model.ec2OthersSev.HIGH,
+        medium: ec2Model.ec2OthersSev.MEDIUM,
+        low: ec2Model.ec2OthersSev.LOW,
+      });
+    }
+  }
 
   for (const [svcKey, resMap] of svcMap.entries()) {
     const resources = Array.from(resMap.values()).sort((a, b) => a.sevOrder - b.sevOrder || b.findings.length - a.findings.length);
@@ -205,21 +264,44 @@ function renderServiceSummaryTable(data) {
 
 function renderServiceDetailTable(svc) {
   if (svc.key === 'ec2') {
+    const showOther = Boolean(svc.hasOtherAssocColumn);
+    const rows = svc.resources
+      .map((r) => {
+        const title = r.isInstanceRow ? r.displayTitle : (r.name || r.uid);
+        const sub = r.isInstanceRow
+          ? r.displaySubtitle
+          : `${r.subNote || 'Unable to fetch'} · ${r.region}`;
+        const fCount = r.findingCount ?? (r.findings ? r.findings.length : 0);
+        return `<tr class="filterable-item" data-severity="${esc(r.highestSev)}" data-name="${esc((title + ' ' + (r.instanceId || r.uid || '')).toLowerCase())}">
+          <td><strong class="entity-name">${esc(title)}</strong><br><small class="sub">${esc(sub)}</small></td>
+          <td>${sevBadge(r.highestSev)}<br><small class="sub">${fCount} finding${fCount === 1 ? '' : 's'}</small></td>
+          <td><div class="cell-pre">${esc(r.ec2Text || 'No direct findings')}</div></td>
+          <td><div class="cell-pre">${esc(r.ebsText || 'No findings')}</div></td>
+          <td><div class="cell-pre">${esc(r.sgText || 'No findings')}</div></td>
+          ${showOther ? `<td><div class="cell-pre">${esc(r.otherAssocText || 'No findings')}</div></td>` : ''}
+          <td><div class="cell-pre">${esc(Array.from(r.recs).join('\n'))}</div></td>
+          <td><div class="cell-pre">${esc(Array.from(r.costs).join('\n'))}</div></td>
+          <td><div class="cell-pre">${esc(Array.from(r.infras).join('\n'))}</div></td>
+        </tr>`;
+      })
+      .join('');
+    return `<div class="table-wrap"><table><thead><tr><th>Instance</th><th>Risk Level</th><th>EC2 Findings</th><th>EBS Findings</th><th>Security Group Findings</th>${showOther ? '<th>Other Associated Findings</th>' : ''}<th>Remediation &amp; Recommendation</th><th>Cost Impact</th><th>Infra Impact</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  if (svc.key === 'ec2-others') {
     const rows = svc.resources
       .map(
         (r) => `<tr class="filterable-item" data-severity="${esc(r.highestSev)}" data-name="${esc((r.name + ' ' + r.uid).toLowerCase())}">
-          <td><strong class="entity-name">${esc(r.name)}</strong><br><small class="sub">${esc(r.uid)} · ${esc(r.region)}</small></td>
-          <td>${sevBadge(r.highestSev)}<br><small class="sub">${r.findings.length} findings</small></td>
-          <td><div class="cell-pre">${esc(r.ec2Findings.join('\n') || 'No findings')}</div></td>
-          <td><div class="cell-pre">${esc(r.ebsFindings.join('\n') || 'No findings')}</div></td>
-          <td><div class="cell-pre">${esc(r.sgFindings.join('\n') || 'No findings')}</div></td>
+          <td><strong class="entity-name">${esc(r.name || r.uid)}</strong><br><small class="sub">Unassociated to Instance · ${esc(r.region)}</small></td>
+          <td>${sevBadge(r.highestSev)}<br><small class="sub">${r.findings.length} finding${r.findings.length === 1 ? '' : 's'}</small></td>
+          <td><div class="cell-pre">${esc(r.findings.join('\n'))}</div></td>
           <td><div class="cell-pre">${esc(Array.from(r.recs).join('\n'))}</div></td>
           <td><div class="cell-pre">${esc(Array.from(r.costs).join('\n'))}</div></td>
           <td><div class="cell-pre">${esc(Array.from(r.infras).join('\n'))}</div></td>
         </tr>`
       )
       .join('');
-    return `<div class="table-wrap"><table><thead><tr><th>Instance</th><th>Risk Level</th><th>EC2 Findings</th><th>EBS Findings</th><th>Security Group Findings</th><th>Remediation &amp; Recommendation</th><th>Cost Impact</th><th>Infra Impact</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    return `<div class="table-wrap"><table><thead><tr><th>Resource</th><th>Risk Level</th><th>Findings</th><th>Remediation &amp; Recommendation</th><th>Cost Impact</th><th>Infra Impact</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
   const rows = svc.resources
@@ -241,8 +323,8 @@ function renderServiceDetailTable(svc) {
  * Generates the Single-Account HTML report matching the user's attached template:
  * "<CLIENT> — AWS Security Posture & Resource-Based Findings"
  */
-export function generateSingleAccountHtml({ scanId, clientName, accountId, accountName, regions, mode, liveInventory, findings, generatedAt, outputFileName = null }) {
-  const data = buildAccountReportData(findings);
+export function generateSingleAccountHtml({ scanId, clientName, accountId, accountName, regions, mode, liveInventory, findings, ec2Inventory = null, generatedAt, outputFileName = null }) {
+  const data = buildAccountReportData(findings, ec2Inventory);
   const dateStr = String(generatedAt || new Date().toISOString()).slice(0, 10);
   const regionText = (regions && regions.length ? regions : data.regions).join(', ') || 'global';
 
@@ -387,7 +469,7 @@ export function generateMultiAccountHtml({ clientId, clientName, accountsWithSca
 
   accountsWithScans.forEach((entry, idx) => {
     const key = String(idx);
-    const data = buildAccountReportData(entry.findings || []);
+    const data = buildAccountReportData(entry.findings || [], entry.ec2Inventory || null);
     const svcPairs = [[`a${idx}-sum`, 'Service Summary']];
 
     accountTabBlocks.push(

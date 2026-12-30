@@ -118,6 +118,7 @@ export function initSchema() {
       network_exposure_count INTEGER NOT NULL DEFAULT 0,
       services_count INTEGER NOT NULL DEFAULT 0,
       live_inventory INTEGER NOT NULL DEFAULT 0,
+      ec2_inventory_json TEXT DEFAULT '',
       xlsx_path TEXT,
       html_path TEXT,
       error_message TEXT,
@@ -274,6 +275,10 @@ export function initSchema() {
   const batchCols = db.prepare(`PRAGMA table_info(scan_batches)`).all().map((c) => c.name);
   if (!batchCols.includes('progress_log')) {
     db.exec(`ALTER TABLE scan_batches ADD COLUMN progress_log TEXT DEFAULT ''`);
+  }
+  const scanCols = db.prepare(`PRAGMA table_info(scans)`).all().map((c) => c.name);
+  if (!scanCols.includes('ec2_inventory_json')) {
+    db.exec(`ALTER TABLE scans ADD COLUMN ec2_inventory_json TEXT DEFAULT ''`);
   }
 }
 

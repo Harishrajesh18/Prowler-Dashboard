@@ -11,6 +11,7 @@ import { generateSingleAccountHtml, generateMultiAccountHtml, buildAccountReport
 import { parseProwlerCsv } from '../reports/csvParser.js';
 import { generateDemoFindings } from './demoFindings.js';
 import { sendBatchAcknowledgementEmail, getNotificationSettings } from './mailer.js';
+import { fetchEc2Inventory, safeParseInventory } from './ec2Enricher.js';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -135,7 +136,7 @@ function stripAnsi(str) {
   return String(str || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
 }
 
-function appendBatchLog(batchId, line) {
+export function appendBatchLog(batchId, line) {
   try {
     const row = db.prepare('SELECT progress_log FROM scan_batches WHERE id = ?').get(batchId);
     const stamp = new Date().toISOString().slice(11, 19);
@@ -304,11 +305,12 @@ export async function saveScanAndGenerateReports({
   findings,
   triggeredBy = 'system',
   liveInventory = false,
+  ec2Inventory = null,
   startedAt = new Date().toISOString(),
 }) {
   const scanId = safeId('scan');
   const completedAt = new Date().toISOString();
-  const reportData = buildAccountReportData(findings);
+  const reportData = buildAccountReportData(findings, ec2Inventory);
 
   const xlsxResult = await generateXlsxReport({
     scanId,
@@ -316,6 +318,7 @@ export async function saveScanAndGenerateReports({
     accountName: account.account_name,
     clientName: client.name,
     findings,
+    ec2Inventory,
   });
 
   const htmlResult = generateSingleAccountHtml({
@@ -327,6 +330,7 @@ export async function saveScanAndGenerateReports({
     mode,
     liveInventory,
     findings,
+    ec2Inventory,
     generatedAt: completedAt,
   });
 
@@ -337,8 +341,8 @@ export async function saveScanAndGenerateReports({
         id, batch_id, client_id, account_db_id, account_id, account_name, auth_method, regions,
         mode, status, security_score, total_resources, clear_resources, total_findings,
         critical_count, high_count, medium_count, low_count, network_exposure_count,
-        services_count, live_inventory, xlsx_path, html_path, triggered_by, started_at, completed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        services_count, live_inventory, ec2_inventory_json, xlsx_path, html_path, triggered_by, started_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       scanId,
       batchId,
@@ -360,6 +364,7 @@ export async function saveScanAndGenerateReports({
       reportData.sg,
       reportData.nsvc,
       liveInventory ? 1 : 0,
+      ec2Inventory ? JSON.stringify(ec2Inventory) : '',
       xlsxResult.fileName,
       htmlResult.fileName,
       triggeredBy,
@@ -434,6 +439,7 @@ export function regenerateClientConsolidatedReport(clientId) {
       mode: latestScan.mode || 'LIVE',
       scanId: latestScan.id,
       liveInventory: Boolean(latestScan.live_inventory),
+      ec2Inventory: safeParseInventory(latestScan.ec2_inventory_json),
       findings,
     });
   }
@@ -460,6 +466,7 @@ export function regenerateClientConsolidatedReport(clientId) {
       mode: entry.mode,
       liveInventory: entry.liveInventory,
       findings: entry.findings,
+      ec2Inventory: entry.ec2Inventory,
       generatedAt: now,
       outputFileName: `${safeClient}_${safeAcc}_${entry.accountId}_Single-Account_Report_${client.id}.html`,
     });
@@ -517,6 +524,7 @@ async function runBatchWorker({
       let actualMode = 'DEMO';
       let liveInv = false;
 
+      let ec2Inventory = null;
       if (preferMode === 'LIVE' || (preferMode === 'AUTO' && prowlerReady)) {
         if (!prowlerReady) {
           throw new Error('Prowler CLI is not installed on this host. Switch mode to Demo or import a Prowler CSV.');
@@ -524,6 +532,8 @@ async function runBatchWorker({
         findings = await runLiveProwlerCli(acc, accRegions, batchId);
         actualMode = 'LIVE';
         liveInv = true;
+        // Post-scan read-only EC2 enrichment (never fails or stops report generation)
+        ec2Inventory = await fetchEc2Inventory(acc, accRegions, findings, batchId);
       } else {
         appendBatchLog(batchId, `Running Demo simulation for ${acc.account_name} (${acc.account_id})...`);
         findings = generateDemoFindings({
@@ -544,6 +554,7 @@ async function runBatchWorker({
         findings,
         triggeredBy,
         liveInventory: liveInv,
+        ec2Inventory,
         startedAt: scanStart,
       });
 

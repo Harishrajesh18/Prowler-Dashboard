@@ -23,6 +23,7 @@ import {
   saveScanAndGenerateReports,
   regenerateClientConsolidatedReport,
 } from '../services/scanner.js';
+import { fetchEc2Inventory } from '../services/ec2Enricher.js';
 import {
   getNotificationSettings,
   sendEmailNotification,
@@ -684,6 +685,7 @@ router.post('/scans/import-csv', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANA
 
     const parsed = parseProwlerCsv(req.file.buffer);
     const regions = parsed.regions.length > 0 ? parsed.regions : parseJsonSafe(account.regions, ['ap-south-1']);
+    const ec2Inventory = await fetchEc2Inventory(account, regions, parsed.findings);
 
     const scan = await saveScanAndGenerateReports({
       account,
@@ -692,7 +694,8 @@ router.post('/scans/import-csv', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANA
       mode: 'CSV_IMPORT',
       findings: parsed.findings,
       triggeredBy: req.user.email,
-      liveInventory: false,
+      liveInventory: Boolean(ec2Inventory?.ok),
+      ec2Inventory,
     });
 
     regenerateClientConsolidatedReport(client.id);
