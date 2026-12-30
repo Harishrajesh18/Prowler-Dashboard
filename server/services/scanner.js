@@ -245,19 +245,42 @@ async function runLiveProwlerCli(account, regions, batchId = null) {
       });
     });
 
-    const csvFiles = findCsvFilesRecursive(tmpDir);
-    if (csvFiles.length === 0) {
+    const allCsvFiles = findCsvFilesRecursive(tmpDir);
+    // Prowler 5.x auto-generates dozens of compliance CSVs inside <outputDir>/compliance/ during default scans.
+    // ONLY take the main root findings CSV (<outputDir>/prowler-output-<accountId>-<timestamp>.csv), NEVER compliance CSVs.
+    const rootCsvFiles = fs
+      .readdirSync(tmpDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.csv'))
+      .map((entry) => path.join(tmpDir, entry.name));
+
+    const mainOutputCsvs = rootCsvFiles.filter((filePath) =>
+      /^prowler-output-.*\.csv$/i.test(path.basename(filePath))
+    );
+    const candidateCsvs = mainOutputCsvs.length > 0 ? mainOutputCsvs : rootCsvFiles;
+
+    if (candidateCsvs.length === 0) {
       const errTail = tailLines.slice(-10).join(' | ') || `exit code ${exitCode}`;
-      throw new Error(`Prowler exited with code ${exitCode} without generating a CSV report: ${errTail}`);
+      const complianceCount = allCsvFiles.length;
+      const extra = complianceCount > 0 ? ` (found ${complianceCount} compliance CSV(s) only, missing main prowler-output-*.csv)` : '';
+      throw new Error(`Prowler exited with code ${exitCode} without generating main prowler-output-*.csv report${extra}: ${errTail}`);
     }
 
     if (exitCode !== 0 && exitCode !== 3 && batchId) {
-      appendBatchLog(batchId, `Warning: Prowler exited with code ${exitCode}, but CSV report was generated and will be parsed.`);
+      appendBatchLog(batchId, `Warning: Prowler exited with code ${exitCode}, but main CSV report was generated and will be parsed.`);
     }
 
-    // Parse the largest generated CSV file (in case multiple helper files exist)
-    csvFiles.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
-    const csvBuf = fs.readFileSync(csvFiles[0]);
+    candidateCsvs.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+    const selectedCsv = candidateCsvs[0];
+    const selectedSizeKb = (fs.statSync(selectedCsv).size / 1024).toFixed(1);
+    const skippedCompliance = allCsvFiles.length - rootCsvFiles.length;
+    if (batchId) {
+      appendBatchLog(
+        batchId,
+        `Using main CSV: ${path.basename(selectedCsv)} (${selectedSizeKb} KB)${skippedCompliance > 0 ? ` — ignored ${skippedCompliance} compliance CSV(s)` : ''}.`
+      );
+    }
+
+    const csvBuf = fs.readFileSync(selectedCsv);
     const parsed = parseProwlerCsv(csvBuf);
     if (batchId) {
       appendBatchLog(batchId, `Parsed ${parsed.findings.length} FAIL finding(s) (${parsed.passedCount} PASS ignored) for ${account.account_name}.`);
