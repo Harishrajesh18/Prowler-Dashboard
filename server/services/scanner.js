@@ -330,68 +330,75 @@ export async function saveScanAndGenerateReports({
     generatedAt: completedAt,
   });
 
-  db.prepare(
-    `INSERT INTO scans (
-      id, batch_id, client_id, account_db_id, account_id, account_name, auth_method, regions,
-      mode, status, security_score, total_resources, clear_resources, total_findings,
-      critical_count, high_count, medium_count, low_count, network_exposure_count,
-      services_count, live_inventory, xlsx_path, html_path, triggered_by, started_at, completed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    scanId,
-    batchId,
-    client.id,
-    account.id,
-    account.account_id,
-    account.account_name,
-    account.auth_method,
-    JSON.stringify(regions),
-    mode,
-    reportData.grade,
-    reportData.R,
-    reportData.clear,
-    reportData.F,
-    reportData.C,
-    reportData.H,
-    reportData.M,
-    reportData.L,
-    reportData.sg,
-    reportData.nsvc,
-    liveInventory ? 1 : 0,
-    xlsxResult.fileName,
-    htmlResult.fileName,
-    triggeredBy,
-    startedAt,
-    completedAt
-  );
-
-  const insertFinding = db.prepare(
-    `INSERT INTO findings (
-      scan_id, service_name, check_title, severity, status, resource_uid,
-      resource_name, region, risk, remediation_text, cost_impact, infra_impact
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-
-  for (const f of findings) {
-    insertFinding.run(
+  db.exec('BEGIN');
+  try {
+    db.prepare(
+      `INSERT INTO scans (
+        id, batch_id, client_id, account_db_id, account_id, account_name, auth_method, regions,
+        mode, status, security_score, total_resources, clear_resources, total_findings,
+        critical_count, high_count, medium_count, low_count, network_exposure_count,
+        services_count, live_inventory, xlsx_path, html_path, triggered_by, started_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
       scanId,
-      f.service_name,
-      f.check_title,
-      String(f.severity || 'LOW').toUpperCase(),
-      f.status || 'FAIL',
-      f.resource_uid || '',
-      f.resource_name || '',
-      f.region || 'global',
-      f.risk || '',
-      f.remediation_text || '',
-      f.cost_impact || '',
-      f.infra_impact || ''
+      batchId,
+      client.id,
+      account.id,
+      account.account_id,
+      account.account_name,
+      account.auth_method,
+      JSON.stringify(regions),
+      mode,
+      reportData.grade,
+      reportData.R,
+      reportData.clear,
+      reportData.F,
+      reportData.C,
+      reportData.H,
+      reportData.M,
+      reportData.L,
+      reportData.sg,
+      reportData.nsvc,
+      liveInventory ? 1 : 0,
+      xlsxResult.fileName,
+      htmlResult.fileName,
+      triggeredBy,
+      startedAt,
+      completedAt
     );
-  }
 
-  db.prepare(
-    `UPDATE aws_accounts SET last_scan_id = ?, last_scan_at = ?, last_scan_status = 'COMPLETED', updated_at = ? WHERE id = ?`
-  ).run(scanId, completedAt, completedAt, account.id);
+    const insertFinding = db.prepare(
+      `INSERT INTO findings (
+        scan_id, service_name, check_title, severity, status, resource_uid,
+        resource_name, region, risk, remediation_text, cost_impact, infra_impact
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const f of findings) {
+      insertFinding.run(
+        scanId,
+        f.service_name,
+        f.check_title,
+        String(f.severity || 'LOW').toUpperCase(),
+        String(f.status || 'FAIL').toUpperCase().trim(),
+        f.resource_uid || '',
+        f.resource_name || '',
+        f.region || 'global',
+        f.risk || '',
+        f.remediation_text || '',
+        f.cost_impact || '',
+        f.infra_impact || ''
+      );
+    }
+
+    db.prepare(
+      `UPDATE aws_accounts SET last_scan_id = ?, last_scan_at = ?, last_scan_status = 'COMPLETED', updated_at = ? WHERE id = ?`
+    ).run(scanId, completedAt, completedAt, account.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   return db.prepare('SELECT * FROM scans WHERE id = ?').get(scanId);
 }

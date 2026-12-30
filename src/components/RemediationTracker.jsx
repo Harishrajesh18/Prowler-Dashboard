@@ -93,6 +93,10 @@ export default function RemediationTracker({ user, onNotify, onNotificationsChan
     }
   };
 
+  const loadAll = async () => {
+    await Promise.all([loadMetaAndRequests().catch((err) => onNotify(err.message, 'error')), loadFindings()]);
+  };
+
   useEffect(() => {
     loadMetaAndRequests().catch((err) => onNotify(err.message, 'error'));
   }, []);
@@ -263,7 +267,7 @@ export default function RemediationTracker({ user, onNotify, onNotificationsChan
             }`}
           >
             <div className="text-[10px] font-bold uppercase text-slate-500">{c.label}</div>
-            <div className="text-2xl font-extrabold mt-0.5">{counts[c.key] || 0}</div>
+            <div className="text-2xl font-extrabold mt-0.5">{loading && items.length === 0 ? '…' : (counts[c.key] || 0)}</div>
           </button>
         ))}
       </div>
@@ -278,8 +282,8 @@ export default function RemediationTracker({ user, onNotify, onNotificationsChan
             </h2>
             <p className="text-[11px] text-slate-500">Track requests sent to Admin and inspect auto-validated fixes once reruns complete.</p>
           </div>
-          <button onClick={() => loadMetaAndRequests()} className="p-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-600">
-            <RefreshCw className="w-3.5 h-3.5" />
+          <button onClick={loadAll} title="Refresh tracker & findings" className="p-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-600">
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
         </div>
 
@@ -433,6 +437,15 @@ export default function RemediationTracker({ user, onNotify, onNotificationsChan
               className="pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-300 w-52"
             />
           </form>
+          <button
+            type="button"
+            onClick={loadAll}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700"
+            title="Reload latest findings"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
         </div>
 
         {canEdit && selectedItemObjects.length > 0 && (

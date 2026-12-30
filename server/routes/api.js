@@ -1101,12 +1101,19 @@ router.get('/remediation/findings', requireAuth, (req, res) => {
     const trackedMap = new Map(trackedRows.map((r) => [r.finding_key, r]));
     const seenKeys = new Set();
 
-    const latestScan = acc.last_scan_id
+    let latestScan = acc.last_scan_id
       ? db.prepare('SELECT id, completed_at, mode FROM scans WHERE id = ?').get(acc.last_scan_id)
       : null;
+    if (!latestScan) {
+      latestScan = db
+        .prepare(`SELECT id, completed_at, mode FROM scans WHERE account_db_id = ? AND status = 'COMPLETED' ORDER BY completed_at DESC LIMIT 1`)
+        .get(acc.id);
+    }
 
     if (latestScan) {
-      const scanFindings = db.prepare(`SELECT * FROM findings WHERE scan_id = ? AND status = 'FAIL'`).all(latestScan.id);
+      const scanFindings = db
+        .prepare(`SELECT service_name, check_title, severity, resource_uid, resource_name, region FROM findings WHERE scan_id = ? AND UPPER(TRIM(status)) = 'FAIL'`)
+        .all(latestScan.id);
       for (const f of scanFindings) {
         const key = makeFindingKey(f);
         if (seenKeys.has(key)) continue;
@@ -1128,8 +1135,6 @@ router.get('/remediation/findings', requireAuth, (req, res) => {
           resource_uid: f.resource_uid,
           resource_name: f.resource_name,
           region: f.region,
-          risk: f.risk,
-          remediation_text: f.remediation_text,
           status: st,
           analyst_note: tr?.analyst_note || '',
           updated_by: tr?.updated_by || '',
