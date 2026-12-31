@@ -44,6 +44,10 @@ export function StatusBadge({ status }) {
   const map = {
     COMPLETED: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     RUNNING: 'bg-blue-50 text-blue-700 border-blue-200',
+    PROCESSING: 'bg-blue-50 text-blue-700 border-blue-200',
+    QUEUED: 'bg-amber-50 text-amber-700 border-amber-200',
+    PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
+    SCHEDULED: 'bg-indigo-50 text-indigo-700 border-indigo-200',
     FAILED: 'bg-red-50 text-red-700 border-red-200',
     PARTIAL: 'bg-amber-50 text-amber-700 border-amber-200',
     SENT: 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -56,6 +60,17 @@ export function StatusBadge({ status }) {
       {status || 'NEVER'}
     </span>
   );
+}
+
+export function formatDuration(seconds) {
+  if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return '—';
+  const s = Math.max(0, Math.round(Number(seconds)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m ${rem}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
 }
 
 export function Modal({ open, title, subtitle, onClose, maxWidth = 'max-w-2xl', children }) {

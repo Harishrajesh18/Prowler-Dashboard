@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { db, parseJsonSafe, logAudit } from '../db.js';
+import { db, parseJsonSafe, logAudit, getProcessingSettings } from '../db.js';
 import { decryptSecret, safeId } from '../config.js';
 import { generateXlsxReport } from '../reports/xlsxGenerator.js';
 import { generateSingleAccountHtml, generateMultiAccountHtml, buildAccountReportData } from '../reports/htmlGenerator.js';
@@ -639,21 +639,204 @@ async function runBatchWorker({
   return { batch, scans: completedScans, prowlerInstalled: prowlerReady, lastError };
 }
 
-function createBatchRecord({ name, triggerType, scheduleId, triggeredBy, targetScope, accounts }) {
-  const batchId = safeId('batch');
-  const startedAt = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO scan_batches (id, name, trigger_type, schedule_id, triggered_by, target_scope, total_accounts, completed_accounts, failed_accounts, status, progress_log, started_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 'RUNNING', '', ?)`
-  ).run(batchId, name, triggerType, scheduleId, triggeredBy, targetScope, accounts.length, startedAt);
+// Independent FIFO queues & active sets for Manual Trigger vs Scheduled Jobs
+const laneState = {
+  MANUAL: { queue: [], active: new Map() },     // active: batchId -> job meta
+  SCHEDULED: { queue: [], active: new Map() },
+};
+
+function getLaneMaxConcurrency(lane) {
+  const settings = getProcessingSettings();
+  const mode = lane === 'SCHEDULED' ? settings.scheduled_job_mode : settings.manual_trigger_mode;
+  return mode === 'PARALLEL' ? 2 : 1;
+}
+
+function getLaneMode(lane) {
+  const settings = getProcessingSettings();
+  return lane === 'SCHEDULED' ? settings.scheduled_job_mode : settings.manual_trigger_mode;
+}
+
+function buildClientAndAccountLabels(accounts) {
+  const clientNameSet = new Set();
+  const accountLabelList = [];
   for (const acc of accounts) {
-    db.prepare(`UPDATE aws_accounts SET last_scan_status = 'RUNNING', updated_at = ? WHERE id = ?`).run(startedAt, acc.id);
+    const cli = db.prepare('SELECT name FROM clients WHERE id = ?').get(acc.client_id);
+    if (cli?.name) clientNameSet.add(cli.name);
+    accountLabelList.push(`${acc.account_name} (${acc.account_id})`);
   }
-  return batchId;
+  return {
+    clientNames: Array.from(clientNameSet).join(', '),
+    accountNames: accountLabelList.join(', '),
+  };
+}
+
+function syncQueuePositions(lane) {
+  const st = laneState[lane];
+  const stmt = db.prepare(`UPDATE scan_batches SET queue_position = ? WHERE id = ?`);
+  st.queue.forEach((job, idx) => {
+    stmt.run(idx + 1, job.batchId);
+  });
+}
+
+function getCurrentlyProcessingList(lane) {
+  return Array.from(laneState[lane].active.values()).map((j) => ({
+    batch_id: j.batchId,
+    name: j.name,
+    client_names: j.clientNames,
+    account_names: j.accountNames,
+    started_at: j.processingStartedAt,
+  }));
+}
+
+export function getQueueStatus() {
+  const settings = getProcessingSettings();
+  const formatLane = (lane) => {
+    const st = laneState[lane];
+    const mode = lane === 'SCHEDULED' ? settings.scheduled_job_mode : settings.manual_trigger_mode;
+    const active = getCurrentlyProcessingList(lane);
+    const pending = st.queue.map((j, idx) => ({
+      batch_id: j.batchId,
+      name: j.name,
+      client_names: j.clientNames,
+      account_names: j.accountNames,
+      queue_position: idx + 1,
+      queued_at: j.queuedAt,
+      triggered_by: j.triggeredBy,
+      currently_processing: active,
+      acknowledgement: `Queued at position #${idx + 1}. Processing will start automatically when the current ${lane === 'SCHEDULED' ? 'scheduled' : 'manual'} report completes.`,
+    }));
+    return {
+      mode,
+      max_concurrency: mode === 'PARALLEL' ? 2 : 1,
+      active,
+      pending,
+    };
+  };
+  return {
+    settings: {
+      manual_trigger_mode: settings.manual_trigger_mode,
+      scheduled_job_mode: settings.scheduled_job_mode,
+      updated_by: settings.updated_by,
+      updated_at: settings.updated_at,
+    },
+    manual: formatLane('MANUAL'),
+    scheduled: formatLane('SCHEDULED'),
+  };
+}
+
+export function drainQueue(lane) {
+  const st = laneState[lane];
+  if (!st) return;
+  const maxConcurrency = getLaneMaxConcurrency(lane);
+
+  while (st.active.size < maxConcurrency && st.queue.length > 0) {
+    const job = st.queue.shift();
+    const now = new Date().toISOString();
+    job.processingStartedAt = now;
+    st.active.set(job.batchId, job);
+
+    db.prepare(
+      `UPDATE scan_batches SET status = 'RUNNING', queue_position = 0, processing_started_at = ?, started_at = ? WHERE id = ?`
+    ).run(now, now, job.batchId);
+    for (const acc of job.accounts) {
+      db.prepare(`UPDATE aws_accounts SET last_scan_status = 'RUNNING', updated_at = ? WHERE id = ?`).run(now, acc.id);
+    }
+    appendBatchLog(job.batchId, `Dequeued and started processing (${lane} mode: ${getLaneMode(lane)}, active: ${st.active.size}/${maxConcurrency}).`);
+
+    setImmediate(() => {
+      runBatchWorker({
+        batchId: job.batchId,
+        name: job.name,
+        triggerType: job.triggerType,
+        triggeredBy: job.triggeredBy,
+        accounts: job.accounts,
+        regionsOverride: job.regionsOverride,
+        preferMode: job.preferMode,
+        sendAckEmail: job.sendAckEmail,
+        onComplete: job.onComplete,
+      })
+        .catch((err) => {
+          appendBatchLog(job.batchId, `FATAL WORKER ERROR: ${err.message}`);
+          db.prepare(`UPDATE scan_batches SET status = 'FAILED', queue_position = 0, completed_at = ? WHERE id = ?`).run(
+            new Date().toISOString(),
+            job.batchId
+          );
+          for (const acc of job.accounts) {
+            db.prepare(`UPDATE aws_accounts SET last_scan_status = 'FAILED', updated_at = ? WHERE id = ?`).run(
+              new Date().toISOString(),
+              acc.id
+            );
+          }
+        })
+        .finally(() => {
+          st.active.delete(job.batchId);
+          syncQueuePositions(lane);
+          drainQueue(lane);
+        });
+    });
+  }
+
+  syncQueuePositions(lane);
+}
+
+function createBatchRecord({
+  name,
+  triggerType,
+  scheduleId,
+  triggeredBy,
+  targetScope,
+  accounts,
+  regionsOverride = null,
+  preferMode = 'AUTO',
+  sendAckEmail = true,
+  initialStatus = 'QUEUED',
+}) {
+  const batchId = safeId('batch');
+  const now = new Date().toISOString();
+  const lane = triggerType === 'SCHEDULED' ? 'SCHEDULED' : 'MANUAL';
+  const { clientNames, accountNames } = buildClientAndAccountLabels(accounts);
+
+  db.prepare(
+    `INSERT INTO scan_batches (
+      id, name, trigger_type, schedule_id, triggered_by, target_scope,
+      total_accounts, completed_accounts, failed_accounts, status, progress_log,
+      queue_lane, client_names, account_names, account_ids_json, regions_override_json,
+      prefer_mode, send_ack_email, queue_position, queued_at, processing_started_at, started_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+  ).run(
+    batchId,
+    name,
+    triggerType,
+    scheduleId,
+    triggeredBy,
+    targetScope,
+    accounts.length,
+    initialStatus,
+    lane,
+    clientNames,
+    accountNames,
+    JSON.stringify(accounts.map((a) => a.id)),
+    JSON.stringify(regionsOverride || []),
+    preferMode,
+    sendAckEmail ? 1 : 0,
+    now,
+    initialStatus === 'RUNNING' ? now : null,
+    now
+  );
+
+  for (const acc of accounts) {
+    if (initialStatus === 'RUNNING') {
+      db.prepare(`UPDATE aws_accounts SET last_scan_status = 'RUNNING', updated_at = ? WHERE id = ?`).run(now, acc.id);
+    } else {
+      db.prepare(`UPDATE aws_accounts SET last_scan_status = 'QUEUED', updated_at = ? WHERE id = ? AND last_scan_status != 'RUNNING'`).run(now, acc.id);
+    }
+  }
+  return { batchId, lane, clientNames, accountNames, queuedAt: now };
 }
 
 /**
- * Starts a scan batch asynchronously and returns immediately (prevents HTTP 504 timeouts!).
+ * Enqueues a scan batch under its independent lane (MANUAL vs SCHEDULED) and starts immediately
+ * if a concurrency slot is available (Queue = 1, Parallel = 2).
  */
 export function startScanBatchAsync({
   name,
@@ -675,41 +858,64 @@ export function startScanBatchAsync({
     throw new Error('No active AWS accounts matched the scan target.');
   }
 
-  const batchId = createBatchRecord({ name, triggerType, scheduleId, triggeredBy, targetScope, accounts });
-  const batch = db.prepare('SELECT * FROM scan_batches WHERE id = ?').get(batchId);
-
-  // Fire-and-forget safely in background
-  setImmediate(() => {
-    runBatchWorker({
-      batchId,
-      name,
-      triggerType,
-      triggeredBy,
-      accounts,
-      regionsOverride,
-      preferMode,
-      sendAckEmail,
-      onComplete,
-    }).catch((err) => {
-      appendBatchLog(batchId, `FATAL WORKER ERROR: ${err.message}`);
-      db.prepare(`UPDATE scan_batches SET status = 'FAILED', completed_at = ? WHERE id = ?`).run(
-        new Date().toISOString(),
-        batchId
-      );
-      for (const acc of accounts) {
-        db.prepare(`UPDATE aws_accounts SET last_scan_status = 'FAILED', updated_at = ? WHERE id = ?`).run(
-          new Date().toISOString(),
-          acc.id
-        );
-      }
-    });
+  const { batchId, lane, clientNames, accountNames, queuedAt } = createBatchRecord({
+    name,
+    triggerType,
+    scheduleId,
+    triggeredBy,
+    targetScope,
+    accounts,
+    regionsOverride,
+    preferMode,
+    sendAckEmail,
+    initialStatus: 'QUEUED',
   });
 
-  return { batch, account_ids: accounts.map((a) => a.id), async: true };
+  const job = {
+    batchId,
+    name,
+    triggerType,
+    triggeredBy,
+    accounts,
+    regionsOverride,
+    preferMode,
+    sendAckEmail,
+    onComplete,
+    clientNames,
+    accountNames,
+    queuedAt,
+    processingStartedAt: null,
+  };
+
+  laneState[lane].queue.push(job);
+  drainQueue(lane);
+
+  const batch = db.prepare('SELECT * FROM scan_batches WHERE id = ?').get(batchId);
+  const queued = batch.status === 'QUEUED';
+  const currentlyProcessing = getCurrentlyProcessingList(lane);
+  const queuePosition = batch.queue_position || 0;
+  const acknowledgement = queued
+    ? `Request queued (#${queuePosition}) for ${clientNames} — ${accountNames}. Processing will start automatically when the current ${lane === 'SCHEDULED' ? 'scheduled' : 'manual'} report completes.`
+    : `Processing started immediately for ${clientNames} — ${accountNames}.`;
+
+  if (queued) {
+    appendBatchLog(batchId, acknowledgement);
+  }
+
+  return {
+    batch,
+    account_ids: accounts.map((a) => a.id),
+    async: true,
+    queued,
+    queue_lane: lane,
+    queue_position: queuePosition,
+    currently_processing: currentlyProcessing,
+    acknowledgement,
+  };
 }
 
 /**
- * Executes a scan batch synchronously (used by background cron scheduler).
+ * Executes a scan batch synchronously (legacy helper).
  */
 export async function executeScanBatch({
   name,
@@ -730,7 +936,18 @@ export async function executeScanBatch({
     throw new Error('No active AWS accounts matched the scan target.');
   }
 
-  const batchId = createBatchRecord({ name, triggerType, scheduleId, triggeredBy, targetScope, accounts });
+  const { batchId } = createBatchRecord({
+    name,
+    triggerType,
+    scheduleId,
+    triggeredBy,
+    targetScope,
+    accounts,
+    regionsOverride,
+    preferMode,
+    sendAckEmail,
+    initialStatus: 'RUNNING',
+  });
   return runBatchWorker({
     batchId,
     name,

@@ -1,6 +1,6 @@
 import cron from 'node-cron';
 import { db, parseJsonSafe, logAudit } from '../db.js';
-import { executeScanBatch } from './scanner.js';
+import { startScanBatchAsync } from './scanner.js';
 
 const activeTasks = new Map();
 
@@ -53,7 +53,7 @@ export function resolveScheduleAccounts(schedule) {
   return [];
 }
 
-export async function triggerScheduleNow(scheduleId, triggeredBy = 'scheduler') {
+export function triggerScheduleNow(scheduleId, triggeredBy = 'scheduler') {
   const schedule = db.prepare('SELECT * FROM schedules WHERE id = ?').get(scheduleId);
   if (!schedule) throw new Error('Schedule not found');
 
@@ -70,7 +70,7 @@ export async function triggerScheduleNow(scheduleId, triggeredBy = 'scheduler') 
 
   logAudit(triggeredBy, 'SCHEDULE_TRIGGERED', 'schedule', schedule.id, schedule.name);
 
-  return executeScanBatch({
+  return startScanBatchAsync({
     name: `[Scheduled] ${schedule.name}`,
     triggerType: 'SCHEDULED',
     scheduleId: schedule.id,
@@ -89,9 +89,11 @@ export function registerScheduleTask(schedule) {
   if (!cron.validate(schedule.cron_expression)) return;
 
   const task = cron.schedule(schedule.cron_expression, () => {
-    triggerScheduleNow(schedule.id, 'cron-scheduler').catch((err) => {
+    try {
+      triggerScheduleNow(schedule.id, 'cron-scheduler');
+    } catch (err) {
       logAudit('cron-scheduler', 'SCHEDULE_FAILED', 'schedule', schedule.id, err.message);
-    });
+    }
   });
 
   activeTasks.set(schedule.id, task);

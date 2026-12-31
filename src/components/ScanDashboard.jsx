@@ -20,6 +20,7 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
   const [accounts, setAccounts] = useState([]);
   const [clients, setClients] = useState([]);
   const [batches, setBatches] = useState([]);
+  const [queueStatus, setQueueStatus] = useState(null);
   const [loading, setLoading] = useState(true);
   const [scanningIds, setScanningIds] = useState(new Set());
   const [selectedIds, setSelectedIds] = useState(new Set());
@@ -45,6 +46,7 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
       setAccounts(accRes.accounts || []);
       setClients(cliRes.clients || []);
       setBatches(scanRes.batches || []);
+      setQueueStatus(scanRes.queue_status || null);
     } catch (err) {
       if (!silent) onNotify(err.message, 'error');
     } finally {
@@ -56,9 +58,11 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
     load();
   }, []);
 
-  // Auto-poll every 4s while any account or batch is RUNNING (eliminates 504 timeouts!)
+  // Auto-poll every 4s while any account or batch is RUNNING or QUEUED
   const hasRunningJobs = useMemo(
-    () => batches.some((b) => b.status === 'RUNNING') || accounts.some((a) => a.last_scan_status === 'RUNNING'),
+    () =>
+      batches.some((b) => b.status === 'RUNNING' || b.status === 'QUEUED') ||
+      accounts.some((a) => a.last_scan_status === 'RUNNING' || a.last_scan_status === 'QUEUED'),
     [batches, accounts]
   );
 
@@ -131,7 +135,7 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
         body: { account_ids: accountIds, mode: scanMode, batch_name: label, send_ack_email: true },
       });
       if (res.async) {
-        onNotify(`Scan started in background for ${accountIds.length} account(s). Status & logs update live every 4s.`);
+        onNotify(res.acknowledgement || `Scan started in background for ${accountIds.length} account(s). Status & logs update live every 4s.`);
       } else {
         const ackMsg = res.batch?.ack_email_status ? ` · Ack mail: ${res.batch.ack_email_status}` : '';
         onNotify(`Completed scan for ${res.batch?.completed_accounts}/${res.batch?.total_accounts} account(s)${ackMsg}`);
@@ -159,9 +163,10 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
         body: { mode: scanMode, send_ack_email: true },
       });
       onNotify(
-        res.async
-          ? `${client.name} scan started in background (${ids.length} account(s)). Live progress updates automatically.`
-          : `${client.name} scan completed (${res.batch?.completed_accounts} account(s)). Consolidated report updated!`
+        res.acknowledgement ||
+          (res.async
+            ? `${client.name} scan started in background (${ids.length} account(s)). Live progress updates automatically.`
+            : `${client.name} scan completed (${res.batch?.completed_accounts} account(s)). Consolidated report updated!`)
       );
       await load(true);
     } catch (err) {
@@ -309,6 +314,64 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
           </div>
         </div>
       </div>
+
+      {/* Live Manual Trigger Queue Panel (shows pending items, position, currently processing & auto-start ack) */}
+      {queueStatus && (queueStatus.manual?.active?.length > 0 || queueStatus.manual?.pending?.length > 0) && (
+        <div className="bg-white rounded-xl border border-amber-200 p-4 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-extrabold text-slate-900 uppercase tracking-wide">
+              Manual Processing Queue ({queueStatus.manual.mode === 'PARALLEL' ? 'Parallel — Max 2 Simultaneous' : 'Queue — 1 At A Time'})
+            </div>
+            <div className="text-[11px] font-semibold text-slate-600">
+              {queueStatus.manual.active.length} Processing · {queueStatus.manual.pending.length} Pending
+            </div>
+          </div>
+
+          {queueStatus.manual.active.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[10px] uppercase font-bold text-blue-700">Currently Processing</div>
+              {queueStatus.manual.active.map((job) => (
+                <div key={job.batch_id} className="px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-slate-900">{job.client_names || 'Client'}</span>
+                    <span className="text-slate-600"> — {job.account_names || job.name}</span>
+                  </div>
+                  <StatusBadge status="PROCESSING" />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {queueStatus.manual.pending.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-[10px] uppercase font-bold text-amber-700">Pending Requests (Will Start Automatically)</div>
+              {queueStatus.manual.pending.map((p) => (
+                <div key={p.batch_id} className="px-3 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-200 text-amber-900 font-mono text-[10px] font-extrabold mr-2">
+                        #{p.queue_position}
+                      </span>
+                      <span className="font-bold text-slate-900">{p.client_names || 'Client'}</span>
+                      <span className="text-slate-700"> — {p.account_names || p.name}</span>
+                    </div>
+                    <StatusBadge status="PENDING" />
+                  </div>
+                  {p.currently_processing?.length > 0 && (
+                    <div className="text-[11px] text-slate-600">
+                      Currently processing:{' '}
+                      <strong>
+                        {p.currently_processing.map((cp) => `${cp.client_names} — ${cp.account_names}`).join(' | ')}
+                      </strong>
+                    </div>
+                  )}
+                  <div className="text-[11px] text-amber-800 font-semibold">{p.acknowledgement}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Main Accounts Table */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-visible">

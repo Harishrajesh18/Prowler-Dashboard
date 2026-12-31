@@ -3,6 +3,7 @@ import {
   LayoutDashboard,
   Radar,
   Wrench,
+  History,
   FileDown,
   Settings2,
   LogOut,
@@ -19,6 +20,7 @@ import LoginView from './components/LoginView.jsx';
 import SummaryDashboard from './components/SummaryDashboard.jsx';
 import ScanDashboard from './components/ScanDashboard.jsx';
 import RemediationTracker from './components/RemediationTracker.jsx';
+import ReportHistoryDashboard from './components/ReportHistoryDashboard.jsx';
 import ReportsHub from './components/ReportsHub.jsx';
 import AdminPortal from './components/AdminPortal.jsx';
 import { Toast } from './components/ui.jsx';
@@ -178,6 +180,9 @@ export default function App() {
     { id: 'summary', label: 'Summary Dashboard', icon: LayoutDashboard },
     { id: 'scans', label: 'Scan Dashboard', icon: Radar },
     { id: 'tracker', label: 'Remediation Tracker', icon: Wrench },
+    ...(user.role === 'ADMIN' || user.role === 'ANALYST'
+      ? [{ id: 'history', label: 'Report History', icon: History }]
+      : []),
     { id: 'reports', label: 'Reports & Downloads', icon: FileDown },
     ...(user.role === 'ADMIN' ? [{ id: 'admin', label: 'Admin Portal', icon: Settings2 }] : []),
   ];
@@ -333,6 +338,9 @@ export default function App() {
             onNotify={notify}
             onNotificationsChanged={loadNotifications}
           />
+        )}
+        {activeTab === 'history' && (user.role === 'ADMIN' || user.role === 'ANALYST') && (
+          <ReportHistoryDashboard onNotify={notify} />
         )}
         {activeTab === 'reports' && <ReportsHub onNotify={notify} onOpenPreview={openPreview} />}
         {activeTab === 'admin' && user.role === 'ADMIN' && (

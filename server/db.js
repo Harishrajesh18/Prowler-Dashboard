@@ -92,8 +92,26 @@ export function initSchema() {
       ack_email_sent INTEGER NOT NULL DEFAULT 0,
       ack_email_status TEXT DEFAULT '',
       progress_log TEXT DEFAULT '',
+      queue_lane TEXT DEFAULT 'MANUAL',
+      client_names TEXT DEFAULT '',
+      account_names TEXT DEFAULT '',
+      account_ids_json TEXT DEFAULT '[]',
+      regions_override_json TEXT DEFAULT '[]',
+      prefer_mode TEXT DEFAULT 'AUTO',
+      send_ack_email INTEGER DEFAULT 1,
+      queue_position INTEGER DEFAULT 0,
+      queued_at TEXT,
+      processing_started_at TEXT,
       started_at TEXT NOT NULL,
       completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS processing_settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      manual_trigger_mode TEXT NOT NULL CHECK(manual_trigger_mode IN ('QUEUE','PARALLEL')) DEFAULT 'QUEUE',
+      scheduled_job_mode TEXT NOT NULL CHECK(scheduled_job_mode IN ('QUEUE','PARALLEL')) DEFAULT 'QUEUE',
+      updated_by TEXT DEFAULT '',
+      updated_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS scans (
@@ -273,29 +291,64 @@ export function initSchema() {
 
   // Safe schema migrations for existing SQLite databases
   const batchCols = db.prepare(`PRAGMA table_info(scan_batches)`).all().map((c) => c.name);
-  if (!batchCols.includes('progress_log')) {
-    db.exec(`ALTER TABLE scan_batches ADD COLUMN progress_log TEXT DEFAULT ''`);
+  const batchMigrations = [
+    ['progress_log', `TEXT DEFAULT ''`],
+    ['queue_lane', `TEXT DEFAULT 'MANUAL'`],
+    ['client_names', `TEXT DEFAULT ''`],
+    ['account_names', `TEXT DEFAULT ''`],
+    ['account_ids_json', `TEXT DEFAULT '[]'`],
+    ['regions_override_json', `TEXT DEFAULT '[]'`],
+    ['prefer_mode', `TEXT DEFAULT 'AUTO'`],
+    ['send_ack_email', `INTEGER DEFAULT 1`],
+    ['queue_position', `INTEGER DEFAULT 0`],
+    ['queued_at', `TEXT`],
+    ['processing_started_at', `TEXT`],
+  ];
+  for (const [col, def] of batchMigrations) {
+    if (!batchCols.includes(col)) {
+      db.exec(`ALTER TABLE scan_batches ADD COLUMN ${col} ${def}`);
+    }
   }
   const scanCols = db.prepare(`PRAGMA table_info(scans)`).all().map((c) => c.name);
   if (!scanCols.includes('ec2_inventory_json')) {
     db.exec(`ALTER TABLE scans ADD COLUMN ec2_inventory_json TEXT DEFAULT ''`);
   }
+
+  // Ensure default processing_settings row exists
+  const existingSettings = db.prepare('SELECT id FROM processing_settings WHERE id = 1').get();
+  if (!existingSettings) {
+    db.prepare(
+      `INSERT INTO processing_settings (id, manual_trigger_mode, scheduled_job_mode, updated_by, updated_at)
+       VALUES (1, 'QUEUE', 'QUEUE', 'system', ?)`
+    ).run(new Date().toISOString());
+  }
+}
+
+export function getProcessingSettings() {
+  const row = db.prepare('SELECT * FROM processing_settings WHERE id = 1').get();
+  if (row) return row;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO processing_settings (id, manual_trigger_mode, scheduled_job_mode, updated_by, updated_at)
+     VALUES (1, 'QUEUE', 'QUEUE', 'system', ?)`
+  ).run(now);
+  return db.prepare('SELECT * FROM processing_settings WHERE id = 1').get();
 }
 
 export function cleanupStuckJobs() {
   const now = new Date().toISOString();
   try {
     db.prepare(
-      `UPDATE scan_batches SET status = 'FAILED', completed_at = ?, progress_log = COALESCE(progress_log, '') || '\n[SYSTEM] Interrupted by server restart.' WHERE status = 'RUNNING'`
+      `UPDATE scan_batches SET status = 'FAILED', queue_position = 0, completed_at = ?, progress_log = COALESCE(progress_log, '') || '\n[SYSTEM] Interrupted by server restart.' WHERE status IN ('RUNNING', 'QUEUED')`
     ).run(now);
     db.prepare(
       `UPDATE scans SET status = 'FAILED', completed_at = ?, error_message = COALESCE(error_message, 'Interrupted by server restart') WHERE status IN ('RUNNING', 'QUEUED')`
     ).run(now);
     db.prepare(
-      `UPDATE aws_accounts SET last_scan_status = 'FAILED', updated_at = ? WHERE last_scan_status = 'RUNNING'`
+      `UPDATE aws_accounts SET last_scan_status = 'FAILED', updated_at = ? WHERE last_scan_status IN ('RUNNING', 'QUEUED')`
     ).run(now);
     db.prepare(
-      `UPDATE validation_requests SET status = 'PENDING', admin_note = 'Previous rerun was interrupted by server restart. Please rerun.' WHERE status = 'RUNNING'`
+      `UPDATE validation_requests SET status = 'PENDING', admin_note = 'Previous rerun was interrupted by server restart. Please rerun.' WHERE status IN ('RUNNING', 'QUEUED')`
     ).run();
   } catch {
     // non-fatal

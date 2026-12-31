@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import cron from 'node-cron';
-import { db, parseJsonSafe, logAudit, makeFindingKey, createNotification } from '../db.js';
+import { db, parseJsonSafe, logAudit, makeFindingKey, createNotification, getProcessingSettings } from '../db.js';
 import {
   encryptSecret,
   maskSecret,
@@ -22,6 +22,8 @@ import {
   executeScanBatch,
   saveScanAndGenerateReports,
   regenerateClientConsolidatedReport,
+  getQueueStatus,
+  drainQueue,
 } from '../services/scanner.js';
 import { fetchEc2Inventory } from '../services/ec2Enricher.js';
 import {
@@ -732,9 +734,64 @@ router.get('/scans', requireAuth, (req, res) => {
       const errRow = db
         .prepare(`SELECT error_message FROM scans WHERE batch_id = ? AND error_message IS NOT NULL AND error_message != '' ORDER BY started_at DESC LIMIT 1`)
         .get(b.id);
-      return { ...b, last_error: errRow?.error_message || '' };
+      const startRef = b.processing_started_at || b.started_at;
+      const durationSec =
+        startRef && b.completed_at
+          ? Math.max(0, Math.round((new Date(b.completed_at).getTime() - new Date(startRef).getTime()) / 1000))
+          : null;
+      return { ...b, last_error: errRow?.error_message || '', duration_seconds: durationSec };
     });
-  res.json({ scans, batches });
+  res.json({ scans, batches, queue_status: getQueueStatus() });
+});
+
+// --- Processing Behaviour Settings & Live Queue Status ---
+router.get('/settings/processing', requireAuth, (req, res) => {
+  res.json({
+    settings: getProcessingSettings(),
+    queue_status: getQueueStatus(),
+  });
+});
+
+router.put('/settings/processing', requireAuth, requireRole(ROLES.ADMIN), (req, res) => {
+  const existing = getProcessingSettings();
+  const manualMode =
+    req.body?.manual_trigger_mode === 'PARALLEL'
+      ? 'PARALLEL'
+      : req.body?.manual_trigger_mode === 'QUEUE'
+        ? 'QUEUE'
+        : existing.manual_trigger_mode;
+  const scheduledMode =
+    req.body?.scheduled_job_mode === 'PARALLEL'
+      ? 'PARALLEL'
+      : req.body?.scheduled_job_mode === 'QUEUE'
+        ? 'QUEUE'
+        : existing.scheduled_job_mode;
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `UPDATE processing_settings SET manual_trigger_mode = ?, scheduled_job_mode = ?, updated_by = ?, updated_at = ? WHERE id = 1`
+  ).run(manualMode, scheduledMode, req.user.email, now);
+
+  // Immediately drain queues in case capacity increased (QUEUE -> PARALLEL)
+  drainQueue('MANUAL');
+  drainQueue('SCHEDULED');
+
+  logAudit(
+    req.user.email,
+    'PROCESSING_SETTINGS_UPDATED',
+    'processing_settings',
+    '1',
+    `Manual=${manualMode}, Scheduled=${scheduledMode}`
+  );
+
+  res.json({
+    settings: getProcessingSettings(),
+    queue_status: getQueueStatus(),
+  });
+});
+
+router.get('/scans/queue', requireAuth, (req, res) => {
+  res.json(getQueueStatus());
 });
 
 router.get('/scans/:id/findings', requireAuth, (req, res) => {
@@ -928,13 +985,220 @@ router.put('/schedules/:id', requireAuth, requireRole(ROLES.ADMIN), (req, res) =
   });
 });
 
-router.post('/schedules/:id/run-now', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), async (req, res) => {
+router.post('/schedules/:id/run-now', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), (req, res) => {
   try {
-    const result = await triggerScheduleNow(req.params.id, req.user.email);
-    res.json(result);
+    const result = triggerScheduleNow(req.params.id, req.user.email);
+    res.status(202).json(result);
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
+});
+
+// --- Report History Dashboard & Comparison (Admin & Security Analyst only) ---
+router.get('/reports/history', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), (req, res) => {
+  const { client_id = 'ALL', account_db_id = 'ALL', trigger_type = 'ALL', status = 'ALL' } = req.query;
+
+  const clients = db.prepare('SELECT id, name, account_mode FROM clients ORDER BY name ASC').all();
+  const clientMap = new Map(clients.map((c) => [c.id, c]));
+  const accounts = db.prepare('SELECT id, client_id, account_id, account_name FROM aws_accounts ORDER BY account_name ASC').all();
+  const batchMap = new Map(
+    db.prepare('SELECT id, trigger_type, name, queued_at, processing_started_at, completed_at FROM scan_batches').all().map((b) => [b.id, b])
+  );
+
+  const rawScans = db.prepare('SELECT * FROM scans ORDER BY started_at DESC LIMIT 500').all();
+  const enrichedScans = rawScans.map((s) => {
+    const client = clientMap.get(s.client_id);
+    const batch = s.batch_id ? batchMap.get(s.batch_id) : null;
+    const effectiveTrigger = batch?.trigger_type || (s.mode === 'CSV_IMPORT' ? 'CSV_IMPORT' : 'MANUAL');
+    const startMs = s.started_at ? new Date(s.started_at).getTime() : NaN;
+    const endMs = s.completed_at ? new Date(s.completed_at).getTime() : NaN;
+    const durationSec = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, Math.round((endMs - startMs) / 1000)) : null;
+
+    return {
+      id: s.id,
+      batch_id: s.batch_id,
+      batch_name: batch?.name || '',
+      client_id: s.client_id,
+      client_name: client?.name || '',
+      client_account_mode: client?.account_mode || 'MULTI',
+      account_db_id: s.account_db_id,
+      account_id: s.account_id,
+      account_name: s.account_name,
+      trigger_type: effectiveTrigger,
+      mode: s.mode,
+      status: s.status,
+      security_score: s.security_score,
+      total_findings: s.total_findings,
+      critical_count: s.critical_count,
+      high_count: s.high_count,
+      medium_count: s.medium_count,
+      low_count: s.low_count,
+      error_message: s.error_message || '',
+      triggered_by: s.triggered_by || 'system',
+      started_at: s.started_at,
+      completed_at: s.completed_at,
+      duration_seconds: durationSec,
+      xlsx_path: s.xlsx_path,
+      html_path: s.html_path,
+    };
+  });
+
+  // Per-client report totals summary
+  const clientSummary = clients.map((c) => {
+    const cScans = enrichedScans.filter((s) => s.client_id === c.id);
+    const cCompleted = cScans.filter((s) => s.status === 'COMPLETED');
+    const cAccounts = accounts.filter((a) => a.client_id === c.id);
+    return {
+      client_id: c.id,
+      client_name: c.name,
+      account_mode: c.account_mode,
+      account_count: cAccounts.length,
+      total_reports: cScans.length,
+      completed_reports: cCompleted.length,
+      failed_reports: cScans.filter((s) => s.status === 'FAILED').length,
+      last_report_at: cScans[0]?.completed_at || cScans[0]?.started_at || null,
+    };
+  });
+
+  const filtered = enrichedScans.filter((s) => {
+    if (client_id !== 'ALL' && s.client_id !== client_id) return false;
+    if (account_db_id !== 'ALL' && s.account_db_id !== account_db_id) return false;
+    if (trigger_type !== 'ALL' && s.trigger_type !== trigger_type) return false;
+    if (status !== 'ALL' && s.status !== status) return false;
+    return true;
+  });
+
+  res.json({
+    client_summary: clientSummary,
+    clients,
+    accounts,
+    reports: filtered,
+  });
+});
+
+router.get('/reports/history/compare', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), (req, res) => {
+  const { scan_id, previous_scan_id = '' } = req.query;
+  if (!scan_id) return res.status(400).json({ error: 'scan_id is required.' });
+
+  const currentScan = db.prepare('SELECT * FROM scans WHERE id = ?').get(String(scan_id));
+  if (!currentScan || currentScan.status !== 'COMPLETED') {
+    return res.status(404).json({ error: 'Completed report not found.' });
+  }
+
+  // Chronological list of completed scans for this exact AWS account (oldest -> newest)
+  const accountScansAsc = db
+    .prepare(`SELECT id, started_at, completed_at, mode, total_findings, critical_count, high_count, medium_count, low_count, security_score FROM scans WHERE account_db_id = ? AND status = 'COMPLETED' ORDER BY COALESCE(completed_at, started_at) ASC, id ASC`)
+    .all(currentScan.account_db_id);
+
+  const curIdx = accountScansAsc.findIndex((s) => s.id === currentScan.id);
+  let prevScan = null;
+  if (previous_scan_id) {
+    prevScan = accountScansAsc.find((s) => s.id === String(previous_scan_id) && s.id !== currentScan.id) || null;
+  } else if (curIdx > 0) {
+    prevScan = accountScansAsc[curIdx - 1];
+  }
+
+  const loadFindingMap = (scanId) => {
+    const rows = db
+      .prepare(`SELECT service_name, check_title, severity, resource_uid, resource_name, region FROM findings WHERE scan_id = ? AND UPPER(TRIM(status)) = 'FAIL'`)
+      .all(scanId);
+    const map = new Map();
+    for (const r of rows) {
+      const k = makeFindingKey(r);
+      if (!map.has(k)) map.set(k, { ...r, finding_key: k });
+    }
+    return map;
+  };
+
+  const currentMap = loadFindingMap(currentScan.id);
+  const prevMap = prevScan ? loadFindingMap(prevScan.id) : new Map();
+
+  // Compute exact diff
+  const newFindings = [];
+  const unchangedFindings = [];
+  const resolvedFindings = [];
+
+  for (const [k, f] of currentMap.entries()) {
+    if (prevScan && prevMap.has(k)) {
+      unchangedFindings.push({ ...f, diff_status: 'UNCHANGED' });
+    } else {
+      newFindings.push({ ...f, diff_status: 'NEW' });
+    }
+  }
+
+  // Trace each resolved finding chronologically to identify the report where it was FIRST marked resolved
+  const resolvedKeys = [];
+  for (const [k, f] of prevMap.entries()) {
+    if (!currentMap.has(k)) {
+      resolvedKeys.push({ key: k, finding: f });
+    }
+  }
+
+  if (resolvedKeys.length > 0 && accountScansAsc.length > 0) {
+    const prevIdx = prevScan ? accountScansAsc.findIndex((s) => s.id === prevScan.id) : 0;
+    const scanKeySets = new Map();
+    const startIdx = Math.max(0, prevIdx + 1);
+    const endIdx = curIdx >= 0 ? curIdx : accountScansAsc.length - 1;
+    for (let i = startIdx; i <= endIdx; i++) {
+      const sc = accountScansAsc[i];
+      const fMap = sc.id === currentScan.id ? currentMap : loadFindingMap(sc.id);
+      scanKeySets.set(sc.id, new Set(fMap.keys()));
+    }
+
+    for (const { key, finding } of resolvedKeys) {
+      let firstResolvedScan = currentScan;
+      for (let i = startIdx; i <= endIdx; i++) {
+        const sc = accountScansAsc[i];
+        const keySet = scanKeySets.get(sc.id);
+        if (keySet && !keySet.has(key)) {
+          firstResolvedScan = sc;
+          break;
+        }
+      }
+      resolvedFindings.push({
+        ...finding,
+        diff_status: 'RESOLVED',
+        first_resolved_scan_id: firstResolvedScan.id,
+        first_resolved_at: firstResolvedScan.completed_at || firstResolvedScan.started_at,
+      });
+    }
+  }
+
+  const sevRank = { CRITICAL: 1, HIGH: 2, MEDIUM: 3, LOW: 4 };
+  const sortFn = (a, b) => (sevRank[a.severity] || 9) - (sevRank[b.severity] || 9) || String(a.service_name).localeCompare(String(b.service_name));
+  newFindings.sort(sortFn);
+  unchangedFindings.sort(sortFn);
+  resolvedFindings.sort(sortFn);
+
+  const client = db.prepare('SELECT id, name FROM clients WHERE id = ?').get(currentScan.client_id);
+
+  res.json({
+    client_name: client?.name || '',
+    account_id: currentScan.account_id,
+    account_name: currentScan.account_name,
+    current_scan: currentScan,
+    previous_scan: prevScan,
+    available_baselines: accountScansAsc
+      .filter((s) => s.id !== currentScan.id)
+      .slice()
+      .reverse(),
+    summary: {
+      new_count: newFindings.length,
+      unchanged_count: unchangedFindings.length,
+      resolved_count: resolvedFindings.length,
+      current_total: currentMap.size,
+      previous_total: prevMap.size,
+      net_delta: currentMap.size - prevMap.size,
+    },
+    chart_data: [
+      { name: 'New', count: newFindings.length, color: '#ef4444' },
+      { name: 'Unchanged', count: unchangedFindings.length, color: '#64748b' },
+      { name: 'Resolved', count: resolvedFindings.length, color: '#10b981' },
+    ],
+    new_findings: newFindings,
+    unchanged_findings: unchangedFindings,
+    resolved_findings: resolvedFindings,
+  });
 });
 
 router.delete('/schedules/:id', requireAuth, requireRole(ROLES.ADMIN), (req, res) => {
