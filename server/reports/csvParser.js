@@ -130,7 +130,7 @@ export function parseProwlerCsv(buffer) {
     const sevRaw = idxSeverity !== -1 ? String(r[idxSeverity] || 'MEDIUM').trim().toUpperCase() : 'MEDIUM';
     const severity = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].includes(sevRaw) ? sevRaw : 'LOW';
     const service_name = idxService !== -1 && r[idxService] ? String(r[idxService]).trim().toLowerCase() : 'other';
-    const check_title = idxTitle !== -1 && r[idxTitle] ? String(r[idxTitle]).trim() : 'Untitled Prowler Check';
+    const check_title = idxTitle !== -1 && r[idxTitle] ? String(r[idxTitle]).trim() : 'Untitled Shellkode Security Audit Check';
     const resource_uid = idxResourceUid !== -1 && r[idxResourceUid] ? String(r[idxResourceUid]).trim() : '';
     const resource_name = extractResourceName(resource_uid, idxResourceName !== -1 ? String(r[idxResourceName] || '').trim() : '');
     const region = idxRegion !== -1 && r[idxRegion] ? String(r[idxRegion]).trim() : 'global';

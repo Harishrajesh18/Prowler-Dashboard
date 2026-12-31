@@ -178,7 +178,7 @@ export default function SummaryDashboard({ onNotify, onOpenPreview }) {
             <CalendarClock className="w-4 h-4 text-amber-500" />
           </div>
           <div className="text-2xl font-extrabold text-slate-900 mt-1">{kpis.active_schedules || 0}</div>
-          <div className="text-[11px] text-slate-500 mt-0.5">Automated Prowler cron jobs</div>
+          <div className="text-[11px] text-slate-500 mt-0.5">Automated Shellkode Security Audit cron jobs</div>
         </div>
       </div>
 

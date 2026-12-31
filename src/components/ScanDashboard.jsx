@@ -34,6 +34,8 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
   const [logModal, setLogModal] = useState({ open: false, batch: null, scans: [] });
 
   const canScan = user.role === 'ADMIN' || user.role === 'ANALYST';
+  const isViewer = user.role === 'VIEWER';
+  const brandSafeText = (txt) => (isViewer ? String(txt || '').replace(/prowler/gi, 'Shellkode Security Audit') : txt);
 
   const load = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -211,19 +213,32 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
       <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-lg font-extrabold text-slate-900">Prowler Scan Dashboard</h1>
+            <h1 className="text-lg font-extrabold text-slate-900">Shellkode Security Audit Scan Dashboard</h1>
             <p className="text-xs text-slate-500 mt-0.5">
-              Select AWS regions per account with the multi-region toggle, trigger scans, or upload an existing Prowler CSV (<code className="px-1 py-0.5 rounded bg-slate-100 font-mono text-[11px]">input.csv</code>).
+              {canScan ? (
+                <>
+                  Select AWS regions per account with the multi-region toggle, trigger scans, or upload an existing Shellkode Security Audit CSV (<code className="px-1 py-0.5 rounded bg-slate-100 font-mono text-[11px]">input.csv</code>).
+                </>
+              ) : (
+                'View monitored AWS accounts, scan statuses, and download Shellkode Security Audit reports.'
+              )}
             </p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
-            <div
-              title={prowlerStatus?.bin || 'Run setup-prowler.ps1 or use the Dockerfile'}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border ${prowlerInstalled ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-amber-50 border-amber-200 text-amber-800'}`}
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              {prowlerInstalled ? `Prowler CLI Ready (${prowlerStatus?.version || 'Installed'})` : 'Prowler CLI Not Found (Demo / CSV Ready)'}
-            </div>
+            {isViewer ? (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border bg-emerald-50 border-emerald-200 text-emerald-700">
+                <Terminal className="w-3.5 h-3.5" />
+                Shellkode Security Audit Ready
+              </div>
+            ) : (
+              <div
+                title={prowlerStatus?.bin || 'Run setup-prowler.ps1 or use the Dockerfile'}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border ${prowlerInstalled ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-amber-50 border-amber-200 text-amber-800'}`}
+              >
+                <Terminal className="w-3.5 h-3.5" />
+                {prowlerInstalled ? `Shellkode Security Audit Ready (${prowlerStatus?.version || 'Installed'})` : 'Scan Engine Not Found (Demo / CSV Ready)'}
+              </div>
+            )}
             {canScan && (
               <>
                 <select
@@ -234,7 +249,7 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
                 >
                   <option value="AUTO">Mode: Auto</option>
                   <option value="DEMO">Mode: Demo Simulation</option>
-                  <option value="LIVE">Mode: Live Prowler CLI</option>
+                  <option value="LIVE">Mode: Live Shellkode Security Audit</option>
                 </select>
                 {selectedIds.size > 0 && (
                   <button
@@ -466,7 +481,7 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
                               </button>
                               <button
                                 onClick={() => setCsvModal({ open: true, account: a })}
-                                title="Import Prowler CSV (input.csv)"
+                                title="Import Shellkode Security Audit CSV (input.csv)"
                                 className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-semibold"
                               >
                                 <Upload className="w-3 h-3" />
@@ -540,20 +555,20 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
                 <th className="px-4 py-2.5">Admin Ack Email</th>
                 <th className="px-4 py-2.5">Triggered By</th>
                 <th className="px-4 py-2.5">Started</th>
-                <th className="px-4 py-2.5 text-right">Log</th>
+                {!isViewer && <th className="px-4 py-2.5 text-right">Log</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {batches.length === 0 ? (
-                <tr><td colSpan="8" className="px-4 py-6 text-center text-slate-400">No scan batches yet.</td></tr>
+                <tr><td colSpan={isViewer ? 7 : 8} className="px-4 py-6 text-center text-slate-400">No scan batches yet.</td></tr>
               ) : (
                 batches.slice(0, 12).map((b) => (
                   <tr key={b.id} className="hover:bg-slate-50">
                     <td className="px-4 py-2.5">
-                      <div className="font-semibold text-slate-900">{b.name}</div>
+                      <div className="font-semibold text-slate-900">{brandSafeText(b.name)}</div>
                       {b.last_error && (
                         <div className="mt-1 text-[11px] font-mono text-red-600 dark:text-red-400 break-words max-w-md">
-                          {b.last_error}
+                          {brandSafeText(b.last_error)}
                         </div>
                       )}
                     </td>
@@ -569,16 +584,18 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
                         <span className="text-slate-400 text-[11px]">{b.ack_email_status || '—'}</span>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 text-slate-600">{b.triggered_by}</td>
+                    <td className="px-4 py-2.5 text-slate-600">{isViewer && /prowler/i.test(b.triggered_by || '') ? 'Shellkode Security Audit' : b.triggered_by}</td>
                     <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">{formatDate(b.started_at)}</td>
-                    <td className="px-4 py-2.5 text-right">
-                      <button
-                        onClick={() => openBatchLog(b)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700"
-                      >
-                        <Terminal className="w-3 h-3" /> Log
-                      </button>
-                    </td>
+                    {!isViewer && (
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          onClick={() => openBatchLog(b)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700"
+                        >
+                          <Terminal className="w-3 h-3" /> Log
+                        </button>
+                      </td>
+                    )}
                   </tr>
                 ))
               )}
@@ -615,10 +632,10 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
         </div>
       </Modal>
 
-      {/* Import Prowler CSV Modal */}
+      {/* Import Shellkode Security Audit CSV Modal */}
       <Modal
         open={csvModal.open}
-        title="Import Prowler CSV Report"
+        title="Import Shellkode Security Audit CSV Report"
         subtitle={csvModal.account ? `${csvModal.account.client_name} — ${csvModal.account.account_name} (${csvModal.account.account_id})` : ''}
         onClose={() => {
           setCsvModal({ open: false, account: null });
@@ -628,7 +645,7 @@ export default function ScanDashboard({ user, regions, prowlerStatus, onNotify, 
       >
         <form onSubmit={handleImportCsv} className="space-y-4">
           <p className="text-xs text-slate-600 leading-relaxed">
-            Upload a real Prowler output CSV (delimiter auto-detected: comma, semicolon, or tab). Only <strong>STATUS = FAIL</strong> rows are processed to generate the exact formatted <strong>XLSX</strong>, <strong>Single-Account HTML</strong>, and updated <strong>Consolidated Multi-Account Client HTML</strong> reports.
+            Upload a Shellkode Security Audit output CSV (delimiter auto-detected: comma, semicolon, or tab). Only <strong>STATUS = FAIL</strong> rows are processed to generate the exact formatted <strong>XLSX</strong>, <strong>Single-Account HTML</strong>, and updated <strong>Consolidated Multi-Account Client HTML</strong> reports.
           </p>
           <input
             type="file"
