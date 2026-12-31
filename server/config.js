@@ -90,7 +90,7 @@ function base64UrlDecode(str) {
   return Buffer.from(base64, 'base64').toString('utf8');
 }
 
-export function signToken(payload, expiresInSeconds = 60 * 60 * 24) {
+export function signToken(payload, expiresInSeconds = 60 * 60) {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const body = base64UrlEncode(
     JSON.stringify({

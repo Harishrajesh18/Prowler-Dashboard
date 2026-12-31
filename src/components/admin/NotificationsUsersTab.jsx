@@ -191,12 +191,24 @@ export function NotificationsTab({ onNotify }) {
 export function UsersRolesTab({ clients, currentUser, onNotify }) {
   const [users, setUsers] = useState([]);
   const [modalOpen, setModalOpen] = useState(false);
-  const [form, setForm] = useState({ name: '', email: '', password: '', role: 'VIEWER', assigned_client_ids: [] });
+  const [timeoutDrafts, setTimeoutDrafts] = useState({});
+  const [form, setForm] = useState({
+    name: '',
+    email: '',
+    password: '',
+    role: 'VIEWER',
+    session_timeout_minutes: 60,
+    assigned_client_ids: [],
+  });
 
   const load = async () => {
     try {
       const res = await apiFetch('/api/admin/users');
-      setUsers(res.users || []);
+      const list = res.users || [];
+      setUsers(list);
+      const drafts = {};
+      for (const u of list) drafts[u.id] = u.session_timeout_minutes || 60;
+      setTimeoutDrafts(drafts);
     } catch (err) {
       onNotify(err.message, 'error');
     }
@@ -210,9 +222,23 @@ export function UsersRolesTab({ clients, currentUser, onNotify }) {
     e.preventDefault();
     try {
       await apiFetch('/api/admin/users', { method: 'POST', body: form });
-      onNotify(`User ${form.email} created with role ${form.role}.`);
+      onNotify(`User ${form.email} created with role ${form.role} (session: ${form.session_timeout_minutes}m).`);
       setModalOpen(false);
-      setForm({ name: '', email: '', password: '', role: 'VIEWER', assigned_client_ids: [] });
+      setForm({ name: '', email: '', password: '', role: 'VIEWER', session_timeout_minutes: 60, assigned_client_ids: [] });
+      load();
+    } catch (err) {
+      onNotify(err.message, 'error');
+    }
+  };
+
+  const changeSessionTimeout = async (u) => {
+    const mins = Math.round(Number(timeoutDrafts[u.id]));
+    if (!Number.isFinite(mins) || mins < 1 || mins > 10080) {
+      return onNotify('Session expiry must be between 1 and 10080 minutes (7 days).', 'error');
+    }
+    try {
+      await apiFetch(`/api/admin/users/${u.id}`, { method: 'PUT', body: { session_timeout_minutes: mins } });
+      onNotify(`${u.email} session expiry updated to ${mins} minute(s) (applies on next login).`);
       load();
     } catch (err) {
       onNotify(err.message, 'error');
@@ -281,6 +307,7 @@ export function UsersRolesTab({ clients, currentUser, onNotify }) {
               <th className="px-4 py-2.5">Name</th>
               <th className="px-4 py-2.5">Email</th>
               <th className="px-4 py-2.5">Role Assignment</th>
+              <th className="px-4 py-2.5">Session Expiry (min)</th>
               <th className="px-4 py-2.5">Client Scope</th>
               <th className="px-4 py-2.5">Status</th>
               <th className="px-4 py-2.5">Last Login</th>
@@ -303,6 +330,26 @@ export function UsersRolesTab({ clients, currentUser, onNotify }) {
                     <option value="ANALYST">{ROLE_LABELS.ANALYST}</option>
                     <option value="VIEWER">{ROLE_LABELS.VIEWER}</option>
                   </select>
+                </td>
+                <td className="px-4 py-3">
+                  <div className="inline-flex items-center gap-1.5">
+                    <input
+                      type="number"
+                      min={1}
+                      max={10080}
+                      value={timeoutDrafts[u.id] ?? u.session_timeout_minutes ?? 60}
+                      onChange={(e) => setTimeoutDrafts((d) => ({ ...d, [u.id]: e.target.value }))}
+                      className="w-20 px-2 py-1 text-xs font-mono font-bold rounded-lg border border-slate-300 bg-white"
+                      title="Session expiry per login in minutes (1–10080; default 60 = 1 hour)"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => changeSessionTimeout(u)}
+                      className="px-2 py-1 rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 text-white text-[10px] font-bold"
+                    >
+                      Save
+                    </button>
+                  </div>
                 </td>
                 <td className="px-4 py-3 text-[11px] text-slate-600">
                   {u.role !== 'VIEWER' || u.assigned_client_ids.length === 0
@@ -355,6 +402,20 @@ export function UsersRolesTab({ clients, currentUser, onNotify }) {
                 <option value="VIEWER">Viewer (Report Download)</option>
               </select>
             </div>
+          </div>
+
+          <div>
+            <label className="block font-bold text-slate-700 mb-1">Session Expiry per Login (minutes)</label>
+            <input
+              type="number"
+              min={1}
+              max={10080}
+              required
+              value={form.session_timeout_minutes}
+              onChange={(e) => setForm({ ...form, session_timeout_minutes: Number(e.target.value) })}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono"
+            />
+            <div className="text-[10px] text-slate-400 mt-0.5">Default: 60 minutes (1 hour). Allowed range: 1–10,080 minutes (7 days).</div>
           </div>
 
           {form.role === 'VIEWER' && (

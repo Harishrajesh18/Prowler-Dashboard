@@ -51,7 +51,7 @@ function getAuthUser(req) {
   }
   const payload = verifyToken(token);
   if (!payload) return null;
-  const user = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active FROM users WHERE id = ?').get(payload.sub);
+  const user = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, session_timeout_minutes FROM users WHERE id = ?').get(payload.sub);
   if (!user || !user.is_active) return null;
   return {
     ...user,
@@ -130,18 +130,21 @@ router.post('/auth/login', (req, res) => {
   if (!user || !user.is_active || !verifyPassword(password, user.password_hash)) {
     return res.status(401).json({ error: 'Invalid email or password.' });
   }
+  const timeoutMinutes = Math.min(10080, Math.max(1, Number(user.session_timeout_minutes) || 60));
   const now = new Date().toISOString();
   db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(now, user.id);
-  const token = signToken({ sub: user.id, role: user.role, email: user.email });
-  logAudit(user.email, 'USER_LOGIN', 'user', user.id, 'Authenticated via password');
+  const token = signToken({ sub: user.id, role: user.role, email: user.email }, timeoutMinutes * 60);
+  logAudit(user.email, 'USER_LOGIN', 'user', user.id, `Authenticated via password (session: ${timeoutMinutes}m)`);
 
   res.json({
     token,
+    session_timeout_minutes: timeoutMinutes,
     user: {
       id: user.id,
       name: user.name,
       email: user.email,
       role: user.role,
+      session_timeout_minutes: timeoutMinutes,
       assigned_client_ids: parseJsonSafe(user.assigned_client_ids, []),
     },
   });
@@ -1259,10 +1262,11 @@ router.get('/admin/email-logs', requireAuth, requireRole(ROLES.ADMIN), (req, res
 // --- Admin Users & Role Assignment ---
 router.get('/admin/users', requireAuth, requireRole(ROLES.ADMIN), (req, res) => {
   const users = db
-    .prepare('SELECT id, name, email, role, assigned_client_ids, is_active, created_at, last_login_at FROM users ORDER BY created_at DESC')
+    .prepare('SELECT id, name, email, role, assigned_client_ids, is_active, session_timeout_minutes, created_at, last_login_at FROM users ORDER BY created_at DESC')
     .all()
     .map((u) => ({
       ...u,
+      session_timeout_minutes: Number(u.session_timeout_minutes) || 60,
       assigned_client_ids: parseJsonSafe(u.assigned_client_ids, []),
       is_active: Boolean(u.is_active),
     }));
@@ -1270,7 +1274,7 @@ router.get('/admin/users', requireAuth, requireRole(ROLES.ADMIN), (req, res) => 
 });
 
 router.post('/admin/users', requireAuth, requireRole(ROLES.ADMIN), (req, res) => {
-  const { name, email, password, role = ROLES.VIEWER, assigned_client_ids = [] } = req.body || {};
+  const { name, email, password, role = ROLES.VIEWER, assigned_client_ids = [], session_timeout_minutes = 60 } = req.body || {};
   if (!name || !email || !password) {
     return res.status(400).json({ error: 'Name, Email, and Password are mandatory.' });
   }
@@ -1280,12 +1284,16 @@ router.post('/admin/users', requireAuth, requireRole(ROLES.ADMIN), (req, res) =>
   if (String(password).length < 8) {
     return res.status(400).json({ error: 'Password must be at least 8 characters.' });
   }
+  const timeoutMinutes = Math.round(Number(session_timeout_minutes));
+  if (!Number.isFinite(timeoutMinutes) || timeoutMinutes < 1 || timeoutMinutes > 10080) {
+    return res.status(400).json({ error: 'Session expiry must be between 1 and 10080 minutes (7 days).' });
+  }
   const id = safeId('usr');
   const now = new Date().toISOString();
   try {
     db.prepare(
-      `INSERT INTO users (id, name, email, password_hash, role, assigned_client_ids, is_active, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
+      `INSERT INTO users (id, name, email, password_hash, role, assigned_client_ids, is_active, session_timeout_minutes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
     ).run(
       id,
       String(name).trim(),
@@ -1293,12 +1301,13 @@ router.post('/admin/users', requireAuth, requireRole(ROLES.ADMIN), (req, res) =>
       hashPassword(password),
       role,
       JSON.stringify(Array.isArray(assigned_client_ids) ? assigned_client_ids : []),
+      timeoutMinutes,
       now
     );
-    logAudit(req.user.email, 'USER_CREATED', 'user', id, `${email} (${role})`);
-    const created = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, created_at FROM users WHERE id = ?').get(id);
+    logAudit(req.user.email, 'USER_CREATED', 'user', id, `${email} (${role}, session: ${timeoutMinutes}m)`);
+    const created = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, session_timeout_minutes, created_at FROM users WHERE id = ?').get(id);
     res.status(201).json({
-      user: { ...created, assigned_client_ids: parseJsonSafe(created.assigned_client_ids, []), is_active: Boolean(created.is_active) },
+      user: { ...created, session_timeout_minutes: Number(created.session_timeout_minutes) || 60, assigned_client_ids: parseJsonSafe(created.assigned_client_ids, []), is_active: Boolean(created.is_active) },
     });
   } catch (err) {
     res.status(400).json({ error: err.message.includes('UNIQUE') ? 'User email already exists.' : err.message });
@@ -1311,20 +1320,29 @@ router.put('/admin/users/:id', requireAuth, requireRole(ROLES.ADMIN), (req, res)
   const b = req.body || {};
   const role = b.role && Object.values(ROLES).includes(b.role) ? b.role : existing.role;
   const passHash = b.password && String(b.password).length >= 8 ? hashPassword(b.password) : existing.password_hash;
+  let timeoutMinutes = Number(existing.session_timeout_minutes) || 60;
+  if (b.session_timeout_minutes !== undefined) {
+    const parsed = Math.round(Number(b.session_timeout_minutes));
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 10080) {
+      return res.status(400).json({ error: 'Session expiry must be between 1 and 10080 minutes (7 days).' });
+    }
+    timeoutMinutes = parsed;
+  }
   db.prepare(
-    `UPDATE users SET name = ?, role = ?, assigned_client_ids = ?, is_active = ?, password_hash = ? WHERE id = ?`
+    `UPDATE users SET name = ?, role = ?, assigned_client_ids = ?, is_active = ?, password_hash = ?, session_timeout_minutes = ? WHERE id = ?`
   ).run(
     b.name !== undefined ? String(b.name).trim() : existing.name,
     role,
     JSON.stringify(Array.isArray(b.assigned_client_ids) ? b.assigned_client_ids : parseJsonSafe(existing.assigned_client_ids, [])),
     b.is_active === undefined ? existing.is_active : b.is_active ? 1 : 0,
     passHash,
+    timeoutMinutes,
     existing.id
   );
-  logAudit(req.user.email, 'USER_UPDATED', 'user', existing.id, `${existing.email} -> ${role}`);
-  const updated = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, created_at, last_login_at FROM users WHERE id = ?').get(existing.id);
+  logAudit(req.user.email, 'USER_UPDATED', 'user', existing.id, `${existing.email} -> ${role} (session: ${timeoutMinutes}m)`);
+  const updated = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, session_timeout_minutes, created_at, last_login_at FROM users WHERE id = ?').get(existing.id);
   res.json({
-    user: { ...updated, assigned_client_ids: parseJsonSafe(updated.assigned_client_ids, []), is_active: Boolean(updated.is_active) },
+    user: { ...updated, session_timeout_minutes: Number(updated.session_timeout_minutes) || 60, assigned_client_ids: parseJsonSafe(updated.assigned_client_ids, []), is_active: Boolean(updated.is_active) },
   });
 });
 

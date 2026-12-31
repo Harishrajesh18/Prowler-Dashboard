@@ -16,6 +16,7 @@ export function initSchema() {
       role TEXT NOT NULL CHECK(role IN ('ADMIN','ANALYST','VIEWER')),
       assigned_client_ids TEXT DEFAULT '[]',
       is_active INTEGER NOT NULL DEFAULT 1,
+      session_timeout_minutes INTEGER NOT NULL DEFAULT 60,
       created_at TEXT NOT NULL,
       last_login_at TEXT
     );
@@ -312,6 +313,10 @@ export function initSchema() {
   const scanCols = db.prepare(`PRAGMA table_info(scans)`).all().map((c) => c.name);
   if (!scanCols.includes('ec2_inventory_json')) {
     db.exec(`ALTER TABLE scans ADD COLUMN ec2_inventory_json TEXT DEFAULT ''`);
+  }
+  const userCols = db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name);
+  if (!userCols.includes('session_timeout_minutes')) {
+    db.exec(`ALTER TABLE users ADD COLUMN session_timeout_minutes INTEGER NOT NULL DEFAULT 60`);
   }
 
   // Ensure default processing_settings row exists
