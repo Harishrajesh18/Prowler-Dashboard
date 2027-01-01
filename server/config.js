@@ -114,6 +114,15 @@ export function verifyToken(token) {
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [header, body, sig] = parts;
+  let headerObj;
+  try {
+    headerObj = JSON.parse(base64UrlDecode(header));
+  } catch {
+    return null;
+  }
+  if (!headerObj || headerObj.alg !== 'HS256' || (headerObj.typ && headerObj.typ !== 'JWT')) {
+    return null;
+  }
   const expected = crypto
     .createHmac('sha256', JWT_SECRET)
     .update(`${header}.${body}`)
@@ -126,11 +135,22 @@ export function verifyToken(token) {
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const data = JSON.parse(base64UrlDecode(body));
-    if (data.exp && data.exp < Math.floor(Date.now() / 1000)) return null;
+    if (!data || typeof data.sub !== 'string' || !data.sub) return null;
+    if (typeof data.exp !== 'number' || !Number.isFinite(data.exp)) return null;
+    if (data.exp < Math.floor(Date.now() / 1000)) return null;
     return data;
   } catch {
     return null;
   }
+}
+
+export function escapeHtml(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 export function safeId(prefix = 'id') {

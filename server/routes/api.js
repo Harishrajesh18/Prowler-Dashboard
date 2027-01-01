@@ -12,6 +12,7 @@ import {
   verifyPassword,
   signToken,
   verifyToken,
+  escapeHtml,
   safeId,
   REPORTS_DIR,
 } from '../config.js';
@@ -47,7 +48,8 @@ function getAuthUser(req) {
   const authHeader = req.headers.authorization || '';
   if (authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7).trim();
-  } else if (req.query.token) {
+  } else if (req.query.token && req.path.startsWith('/reports/download/')) {
+    // Only allow query-string JWT on direct browser download/preview links to avoid leaking tokens on API calls
     token = String(req.query.token);
   }
   const payload = verifyToken(token);
@@ -55,7 +57,8 @@ function getAuthUser(req) {
   const user = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, session_timeout_minutes, token_version FROM users WHERE id = ?').get(payload.sub);
   if (!user || !user.is_active) return null;
   const currentTv = Number(user.token_version) || 1;
-  if (payload.tv !== undefined && Number(payload.tv) !== currentTv) return null;
+  // Treat legacy tokens missing `tv` as version 1 so any password reset/change revokes them immediately
+  if (Number(payload.tv ?? 1) !== currentTv) return null;
   return {
     id: user.id,
     name: user.name,
@@ -203,9 +206,28 @@ function validatePassword(password, confirmPassword = undefined) {
 
 function getAppBaseUrl(req) {
   if (process.env.APP_BASE_URL) return process.env.APP_BASE_URL.replace(/\/+$/, '');
-  const origin = req.get('origin');
-  if (origin && /^https?:\/\//i.test(origin)) return origin.replace(/\/+$/, '');
-  return `${req.protocol}://${req.get('host')}`;
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const origin = (req.get('origin') || '').trim().replace(/\/+$/, '');
+  if (allowedOrigins.length > 0) {
+    if (origin && allowedOrigins.includes(origin)) return origin;
+    return allowedOrigins[0];
+  }
+  const rawHost = String(req.get('host') || '').trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) ? rawHost : `localhost:${process.env.PORT || 4000}`;
+  const proto = req.protocol === 'https' ? 'https' : 'http';
+  // Only trust Origin when it matches the validated Host header (prevents reset-link poisoning)
+  if (origin && /^https?:\/\//i.test(origin)) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host === safeHost) return `${parsed.protocol}//${parsed.host}`;
+    } catch {
+      // fall through to host
+    }
+  }
+  return `${proto}://${safeHost}`;
 }
 
 async function issueAndEmailPasswordReset({ user, requestedBy, req }) {
@@ -242,12 +264,12 @@ async function issueAndEmailPasswordReset({ user, requestedBy, req }) {
         <p style="margin:4px 0 0;font-size:12px;color:#cbd5e1;">Password Reset Request</p>
       </div>
       <div style="padding:24px;font-size:13px;color:#0f172a;line-height:1.6;">
-        <p>Hello <strong>${user.name}</strong>,</p>
-        <p>A password reset was requested for your account (<strong>${user.email}</strong>). Click the button below to choose a new password. This link can only be used <strong>once</strong> and expires in <strong>${RESET_TOKEN_TTL_MINUTES} minutes</strong>.</p>
+        <p>Hello <strong>${escapeHtml(user.name)}</strong>,</p>
+        <p>A password reset was requested for your account (<strong>${escapeHtml(user.email)}</strong>). Click the button below to choose a new password. This link can only be used <strong>once</strong> and expires in <strong>${RESET_TOKEN_TTL_MINUTES} minutes</strong>.</p>
         <p style="margin:24px 0;">
-          <a href="${resetUrl}" style="display:inline-block;padding:11px 22px;background:#4f46e5;color:#fff;text-decoration:none;border-radius:8px;font-weight:700;">Reset Password</a>
+          <a href="${escapeHtml(resetUrl)}" style="display:inline-block;padding:11px 22px;background:#4f46e5;color:#fff;text-decoration:none;border-radius:8px;font-weight:700;">Reset Password</a>
         </p>
-        <p style="font-size:11px;color:#64748b;word-break:break-all;">Or copy this link into your browser:<br>${resetUrl}</p>
+        <p style="font-size:11px;color:#64748b;word-break:break-all;">Or copy this link into your browser:<br>${escapeHtml(resetUrl)}</p>
         <p style="font-size:11px;color:#64748b;margin-top:18px;">If you did not request this reset, you can safely ignore this email. Your current password remains unchanged.</p>
       </div>
     </div>`,
@@ -274,6 +296,11 @@ router.post('/auth/forgot-password', async (req, res) => {
   const cur = entry && entry.resetAt > nowMs ? entry : { count: 0, resetAt: nowMs + LOGIN_WINDOW_MS };
   cur.count += 1;
   forgotAttempts.set(ip, cur);
+  if (forgotAttempts.size > 5000) {
+    for (const [k, v] of forgotAttempts.entries()) {
+      if (v.resetAt <= nowMs) forgotAttempts.delete(k);
+    }
+  }
 
   try {
     const user = db
@@ -359,10 +386,11 @@ router.get('/meta/regions', requireAuth, (req, res) => {
 
 router.get('/meta/system-status', requireAuth, async (req, res) => {
   const prowler = await getProwlerStatus(req.query.refresh === '1');
+  const isViewer = req.user.role === ROLES.VIEWER;
   res.json({
     prowler_installed: prowler.installed,
-    prowler_version: prowler.version,
-    prowler_bin: prowler.bin,
+    prowler_version: isViewer ? null : prowler.version,
+    prowler_bin: isViewer ? null : prowler.bin,
     auth_methods: Object.values(AUTH_METHODS),
     roles: Object.values(ROLES),
     total_regions: AWS_REGIONS.length,
@@ -588,7 +616,7 @@ router.delete('/clients/:id', requireAuth, requireRole(ROLES.ADMIN), (req, res) 
 });
 
 // --- Centralized IAM User Profiles ---
-router.get('/centralized-profiles', requireAuth, (req, res) => {
+router.get('/centralized-profiles', requireAuth, requireRole(ROLES.ADMIN), (req, res) => {
   const profiles = db
     .prepare('SELECT id, name, description, hub_account_id, iam_username, access_key_preview, default_role_name, default_external_id, created_at, updated_at FROM centralized_profiles ORDER BY name ASC')
     .all();
@@ -871,7 +899,7 @@ router.post('/scans/run-all', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYS
   }
 });
 
-router.get('/scans/batches/:id', requireAuth, (req, res) => {
+router.get('/scans/batches/:id', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), (req, res) => {
   const batch = db.prepare('SELECT * FROM scan_batches WHERE id = ?').get(req.params.id);
   if (!batch) return res.status(404).json({ error: 'Scan batch not found.' });
   const scans = db.prepare('SELECT * FROM scans WHERE batch_id = ? ORDER BY started_at DESC').all(batch.id);
@@ -1052,9 +1080,11 @@ router.get('/reports', requireAuth, (req, res) => {
 
 function resolveReportFile(fileName) {
   if (!fileName) return null;
-  const safeBase = path.basename(fileName);
-  const full = path.join(REPORTS_DIR, safeBase);
-  if (!full.startsWith(REPORTS_DIR) || !fs.existsSync(full)) return null;
+  const safeBase = path.basename(String(fileName));
+  if (!safeBase || safeBase === '.' || safeBase === '..') return null;
+  const baseDir = path.resolve(REPORTS_DIR);
+  const full = path.resolve(baseDir, safeBase);
+  if (!full.startsWith(baseDir + path.sep) || !fs.existsSync(full)) return null;
   return { full, safeBase };
 }
 
@@ -1099,7 +1129,7 @@ router.get('/reports/download/client/:clientId/consolidated', requireAuth, (req,
 });
 
 // --- Schedule Management (Admin) ---
-router.get('/schedules', requireAuth, (req, res) => {
+router.get('/schedules', requireAuth, requireRole(ROLES.ADMIN, ROLES.ANALYST), (req, res) => {
   const schedules = db.prepare('SELECT * FROM schedules ORDER BY created_at DESC').all().map((s) => ({
     ...s,
     regions_override: parseJsonSafe(s.regions_override, []),
@@ -1446,7 +1476,7 @@ router.post('/admin/notifications/test', requireAuth, requireRole(ROLES.ADMIN), 
   const result = await sendEmailNotification({
     subject: '[Shellkode Security Audit] Test Acknowledgement Email',
     textBody: `This is a test acknowledgement email triggered by ${req.user.email} at ${new Date().toISOString()}.`,
-    htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:8px;"><h3>Shellkode Security Audit — Test Acknowledgement</h3><p>Triggered by <strong>${req.user.email}</strong> at ${new Date().toISOString()}.</p><p>Admin report completion acknowledgements will be delivered to this address.</p></div>`,
+    htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;padding:20px;border:1px solid #e2e8f0;border-radius:8px;"><h3>Shellkode Security Audit — Test Acknowledgement</h3><p>Triggered by <strong>${escapeHtml(req.user.email)}</strong> at ${escapeHtml(new Date().toISOString())}.</p><p>Admin report completion acknowledgements will be delivered to this address.</p></div>`,
     recipientsOverride: req.body?.recipients || null,
   });
   res.json(result);
@@ -2007,12 +2037,12 @@ router.post('/validation-requests/:id/rerun', requireAuth, requireRole(ROLES.ADM
           ].filter(Boolean).join('\n'),
           htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;margin:0 auto;">
             <div style="background:#0f172a;color:#fff;padding:18px 22px;border-radius:10px 10px 0 0;">
-              <h3 style="margin:0;">Validation Rerun Completed — ${vr.account_name}</h3>
-              <p style="margin:4px 0 0;font-size:12px;color:#cbd5e1;">AWS Account: ${vr.account_id} · Mode: ${newScan.mode} · Reviewed by: ${adminEmail}</p>
+              <h3 style="margin:0;">Validation Rerun Completed — ${escapeHtml(vr.account_name)}</h3>
+              <p style="margin:4px 0 0;font-size:12px;color:#cbd5e1;">AWS Account: ${escapeHtml(vr.account_id)} · Mode: ${escapeHtml(newScan.mode)} · Reviewed by: ${escapeHtml(adminEmail)}</p>
             </div>
             <div style="border:1px solid #e2e8f0;border-top:none;padding:18px 22px;border-radius:0 0 10px 10px;background:#fff;">
-              <p><strong>Verified Fixed:</strong> <span style="color:#16a34a;">${verifiedFixedCount}</span> &nbsp;|&nbsp; <strong>Still Failing:</strong> <span style="color:#dc2626;">${stillFailingCount}</span></p>
-              ${adminNote ? `<p><strong>Admin Note:</strong> ${adminNote}</p>` : ''}
+              <p><strong>Verified Fixed:</strong> <span style="color:#16a34a;">${escapeHtml(verifiedFixedCount)}</span> &nbsp;|&nbsp; <strong>Still Failing:</strong> <span style="color:#dc2626;">${escapeHtml(stillFailingCount)}</span></p>
+              ${adminNote ? `<p><strong>Admin Note:</strong> ${escapeHtml(adminNote)}</p>` : ''}
               <p style="font-size:12px;color:#475569;">Sign in to <strong>Shellkode Security Audit → Remediation Tracker</strong> to inspect every validated finding and close completed items.</p>
             </div>
           </div>`,
@@ -2112,7 +2142,11 @@ router.get('/notifications', requireAuth, (req, res) => {
 });
 
 router.post('/notifications/:id/read', requireAuth, (req, res) => {
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(req.params.id);
+  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND (user_id = ? OR target_role = ?)').run(
+    req.params.id,
+    req.user.id,
+    req.user.role
+  );
   res.json({ success: true });
 });
 

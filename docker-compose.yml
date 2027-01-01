@@ -10,9 +10,13 @@ services:
       - NODE_ENV=production
       - PORT=4000
       - PROWLER_BIN=/opt/prowler-venv/bin/prowler
-      # Set strong secrets in production (.env file):
+      # Set strong secrets & canonical URL in production (.env file):
       # - PROWLER_MASTER_KEY=<64-hex-or-long-random-string>
       # - JWT_SECRET=<long-random-string>
+      # - APP_BASE_URL=https://audit.yourdomain.com
+      # - ALLOWED_ORIGINS=https://audit.yourdomain.com
+      # - INITIAL_ADMIN_EMAIL=admin@yourdomain.com
+      # - INITIAL_ADMIN_PASSWORD=<strong-unique-password>
     volumes:
       - prowler-data:/app/server/data
     logging:

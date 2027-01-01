@@ -38,11 +38,17 @@ export async function seedIfEmpty() {
   const now = new Date().toISOString();
 
   // 1. Seed default Admin account only (additional users & roles managed inside Admin Portal)
+  const adminName = String(process.env.INITIAL_ADMIN_NAME || 'Admin').trim();
+  const adminEmail = String(process.env.INITIAL_ADMIN_EMAIL || 'admin@prowlerhub.local').trim().toLowerCase();
+  const adminPassword = process.env.INITIAL_ADMIN_PASSWORD || 'Admin@12345';
+  if (!process.env.INITIAL_ADMIN_PASSWORD && process.env.NODE_ENV === 'production') {
+    console.warn('[SECURITY WARNING] Seeding default admin password because INITIAL_ADMIN_PASSWORD is not set. Change it immediately after first login.');
+  }
   const insertUser = db.prepare(
     `INSERT INTO users (id, name, email, password_hash, role, assigned_client_ids, is_active, created_at)
      VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
   );
-  insertUser.run('usr_admin', 'Admin', 'admin@prowlerhub.local', hashPassword('Admin@12345'), 'ADMIN', '[]', now);
+  insertUser.run('usr_admin', adminName, adminEmail, hashPassword(adminPassword), 'ADMIN', '[]', now);
 
   // 2. Notification settings
   getNotificationSettings();

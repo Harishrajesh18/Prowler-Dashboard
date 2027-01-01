@@ -1,6 +1,6 @@
 import nodemailer from 'nodemailer';
 import { db } from '../db.js';
-import { decryptSecret, safeId } from '../config.js';
+import { decryptSecret, escapeHtml, safeId } from '../config.js';
 
 export function getNotificationSettings(includeSecret = false) {
   let row = db.prepare('SELECT * FROM notification_settings WHERE id = 1').get();
@@ -114,14 +114,14 @@ export async function sendBatchAcknowledgementEmail(batch, completedScans) {
     .map((s) => {
       const cname = db.prepare('SELECT name FROM clients WHERE id = ?').get(s.client_id)?.name || s.client_id;
       return `<tr>
-        <td style="padding:8px;border:1px solid #cbd5e1;">${cname}</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;">${s.account_name} (${s.account_id})</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;color:#dc2626;font-weight:bold;">${s.critical_count}</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;color:#ea580c;font-weight:bold;">${s.high_count}</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;">${s.medium_count}</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;">${s.low_count}</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;font-weight:bold;">${s.security_score}%</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;">${s.status}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;">${escapeHtml(cname)}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;">${escapeHtml(s.account_name)} (${escapeHtml(s.account_id)})</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;color:#dc2626;font-weight:bold;">${escapeHtml(s.critical_count)}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;color:#ea580c;font-weight:bold;">${escapeHtml(s.high_count)}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;">${escapeHtml(s.medium_count)}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;">${escapeHtml(s.low_count)}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;font-weight:bold;">${escapeHtml(s.security_score)}%</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;">${escapeHtml(s.status)}</td>
       </tr>`;
     })
     .join('');
@@ -129,14 +129,14 @@ export async function sendBatchAcknowledgementEmail(batch, completedScans) {
   const htmlBody = `
     <div style="font-family:Segoe UI,Arial,sans-serif;max-width:780px;margin:0 auto;color:#0f172a;">
       <div style="background:linear-gradient(135deg,#090d16,#1e1b4b);color:#fff;padding:20px 24px;border-radius:10px 10px 0 0;">
-        <h2 style="margin:0;font-size:18px;">Prowler Security Scan Acknowledgement</h2>
-        <p style="margin:6px 0 0;font-size:13px;color:#cbd5e1;">Batch: ${batch.name} · Trigger: ${batch.trigger_type} · Completed: ${batch.completed_at}</p>
+        <h2 style="margin:0;font-size:18px;">Shellkode Security Audit Scan Acknowledgement</h2>
+        <p style="margin:6px 0 0;font-size:13px;color:#cbd5e1;">Batch: ${escapeHtml(batch.name)} · Trigger: ${escapeHtml(batch.trigger_type)} · Completed: ${escapeHtml(batch.completed_at)}</p>
       </div>
       <div style="border:1px solid #e2e8f0;border-top:none;padding:20px 24px;border-radius:0 0 10px 10px;background:#fff;">
         <p style="margin-top:0;">All reports have been generated and are ready for download (<strong>XLSX</strong>, <strong>Single-Account HTML</strong>, and <strong>Consolidated Multi-Account Client HTML</strong>).</p>
-        <p><strong>Clients Covered:</strong> ${clientNames || 'N/A'}<br/>
-           <strong>Total Accounts Scanned:</strong> ${batch.completed_accounts}/${batch.total_accounts} (${batch.failed_accounts} failed)<br/>
-           <strong>Aggregate Findings:</strong> ${totalCrit} Critical · ${totalHigh} High · ${totalMed} Medium · ${totalLow} Low</p>
+        <p><strong>Clients Covered:</strong> ${escapeHtml(clientNames || 'N/A')}<br/>
+           <strong>Total Accounts Scanned:</strong> ${escapeHtml(batch.completed_accounts)}/${escapeHtml(batch.total_accounts)} (${escapeHtml(batch.failed_accounts)} failed)<br/>
+           <strong>Aggregate Findings:</strong> ${escapeHtml(totalCrit)} Critical · ${escapeHtml(totalHigh)} High · ${escapeHtml(totalMed)} Medium · ${escapeHtml(totalLow)} Low</p>
         <table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:12px;">
           <thead>
             <tr style="background:#f1f5f9;">

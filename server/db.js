@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { DB_PATH } from './config.js';
 
@@ -389,7 +390,7 @@ export function makeFindingKey(f) {
 
 export function createNotification({ userId = null, targetRole = null, title, message, type = 'INFO', entityType = '', entityId = '' }) {
   try {
-    const id = `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const id = `ntf_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     db.prepare(
       `INSERT INTO notifications (id, user_id, target_role, title, message, type, entity_type, entity_id, is_read, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
