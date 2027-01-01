@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
@@ -51,10 +52,17 @@ function getAuthUser(req) {
   }
   const payload = verifyToken(token);
   if (!payload) return null;
-  const user = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, session_timeout_minutes FROM users WHERE id = ?').get(payload.sub);
+  const user = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, session_timeout_minutes, token_version FROM users WHERE id = ?').get(payload.sub);
   if (!user || !user.is_active) return null;
+  const currentTv = Number(user.token_version) || 1;
+  if (payload.tv !== undefined && Number(payload.tv) !== currentTv) return null;
   return {
-    ...user,
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    is_active: user.is_active,
+    session_timeout_minutes: Number(user.session_timeout_minutes) || 60,
     assigned_client_ids: parseJsonSafe(user.assigned_client_ids, []),
   };
 }
@@ -120,20 +128,45 @@ function formatAccountRow(row) {
   };
 }
 
-// --- Public Auth ---
+// --- Public Auth (with lightweight brute-force rate limit) ---
+const loginAttempts = new Map(); // key -> { count, resetAt }
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS = 15;
+
+function getLoginRateKey(req, email) {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  return `${ip}::${String(email || '').trim().toLowerCase()}`;
+}
+
 router.post('/auth/login', (req, res) => {
   const { email, password } = req.body || {};
   if (!email || !password) {
     return res.status(400).json({ error: 'Email and password are required.' });
   }
+  const rateKey = getLoginRateKey(req, email);
+  const nowMs = Date.now();
+  const entry = loginAttempts.get(rateKey);
+  if (entry && entry.resetAt > nowMs && entry.count >= LOGIN_MAX_FAILS) {
+    return res.status(429).json({ error: 'Too many failed login attempts. Please wait 15 minutes and try again.' });
+  }
   const user = db.prepare('SELECT * FROM users WHERE lower(email) = lower(?)').get(String(email).trim());
   if (!user || !user.is_active || !verifyPassword(password, user.password_hash)) {
+    const cur = entry && entry.resetAt > nowMs ? entry : { count: 0, resetAt: nowMs + LOGIN_WINDOW_MS };
+    cur.count += 1;
+    loginAttempts.set(rateKey, cur);
+    if (loginAttempts.size > 5000) {
+      for (const [k, v] of loginAttempts.entries()) {
+        if (v.resetAt <= nowMs) loginAttempts.delete(k);
+      }
+    }
     return res.status(401).json({ error: 'Invalid email or password.' });
   }
+  loginAttempts.delete(rateKey);
   const timeoutMinutes = Math.min(10080, Math.max(1, Number(user.session_timeout_minutes) || 60));
+  const tokenVersion = Number(user.token_version) || 1;
   const now = new Date().toISOString();
   db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(now, user.id);
-  const token = signToken({ sub: user.id, role: user.role, email: user.email }, timeoutMinutes * 60);
+  const token = signToken({ sub: user.id, role: user.role, email: user.email, tv: tokenVersion }, timeoutMinutes * 60);
   logAudit(user.email, 'USER_LOGIN', 'user', user.id, `Authenticated via password (session: ${timeoutMinutes}m)`);
 
   res.json({
@@ -147,6 +180,171 @@ router.post('/auth/login', (req, res) => {
       session_timeout_minutes: timeoutMinutes,
       assigned_client_ids: parseJsonSafe(user.assigned_client_ids, []),
     },
+  });
+});
+
+// --- Password Policy & Single-Use Reset Token Helpers ---
+const RESET_TOKEN_TTL_MINUTES = 30;
+const forgotAttempts = new Map();
+
+function hashResetToken(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken || '')).digest('hex');
+}
+
+function validatePassword(password, confirmPassword = undefined) {
+  if (!password || String(password).length < 8) {
+    return 'Password must be at least 8 characters.';
+  }
+  if (confirmPassword !== undefined && String(password) !== String(confirmPassword)) {
+    return 'Password and confirmation do not match.';
+  }
+  return null;
+}
+
+function getAppBaseUrl(req) {
+  if (process.env.APP_BASE_URL) return process.env.APP_BASE_URL.replace(/\/+$/, '');
+  const origin = req.get('origin');
+  if (origin && /^https?:\/\//i.test(origin)) return origin.replace(/\/+$/, '');
+  return `${req.protocol}://${req.get('host')}`;
+}
+
+async function issueAndEmailPasswordReset({ user, requestedBy, req }) {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt = new Date(now.getTime() + RESET_TOKEN_TTL_MINUTES * 60 * 1000).toISOString();
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashResetToken(rawToken);
+  const tokenId = safeId('rst');
+
+  // Invalidate any previous unused reset tokens for this user
+  db.prepare(`UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL`).run(nowIso, user.id);
+  db.prepare(
+    `INSERT INTO password_reset_tokens (id, user_id, token_hash, requested_by, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(tokenId, user.id, tokenHash, requestedBy, expiresAt, nowIso);
+
+  const resetUrl = `${getAppBaseUrl(req)}/?reset_token=${encodeURIComponent(rawToken)}`;
+  const mailResult = await sendEmailNotification({
+    recipientsOverride: user.email,
+    subject: '[Shellkode Security Audit] Password Reset Request',
+    textBody: [
+      `Hello ${user.name},`,
+      '',
+      `A password reset link was requested for your Shellkode Security Audit account (${user.email}).`,
+      `Reset your password using this single-use link (expires in ${RESET_TOKEN_TTL_MINUTES} minutes):`,
+      resetUrl,
+      '',
+      'If you did not request this reset, you can safely ignore this email.',
+    ].join('\n'),
+    htmlBody: `<div style="font-family:Segoe UI,Arial,sans-serif;max-width:600px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+      <div style="background:linear-gradient(135deg,#090d16 0%,#1e1b4b 100%);color:#fff;padding:22px 24px;">
+        <h2 style="margin:0;font-size:18px;">Shellkode Security Audit</h2>
+        <p style="margin:4px 0 0;font-size:12px;color:#cbd5e1;">Password Reset Request</p>
+      </div>
+      <div style="padding:24px;font-size:13px;color:#0f172a;line-height:1.6;">
+        <p>Hello <strong>${user.name}</strong>,</p>
+        <p>A password reset was requested for your account (<strong>${user.email}</strong>). Click the button below to choose a new password. This link can only be used <strong>once</strong> and expires in <strong>${RESET_TOKEN_TTL_MINUTES} minutes</strong>.</p>
+        <p style="margin:24px 0;">
+          <a href="${resetUrl}" style="display:inline-block;padding:11px 22px;background:#4f46e5;color:#fff;text-decoration:none;border-radius:8px;font-weight:700;">Reset Password</a>
+        </p>
+        <p style="font-size:11px;color:#64748b;word-break:break-all;">Or copy this link into your browser:<br>${resetUrl}</p>
+        <p style="font-size:11px;color:#64748b;margin-top:18px;">If you did not request this reset, you can safely ignore this email. Your current password remains unchanged.</p>
+      </div>
+    </div>`,
+  });
+
+  logAudit(requestedBy, 'PASSWORD_RESET_LINK_ISSUED', 'user', user.id, `${user.email} (mail: ${mailResult.status})`);
+  return { mailResult, expiresAt };
+}
+
+router.post('/auth/forgot-password', async (req, res) => {
+  const genericMsg =
+    'If an active account matches that username or email address, a password reset link has been sent to the registered email address.';
+  const rawIdentifier = String(req.body?.identifier ?? req.body?.email ?? req.body?.username ?? '').trim();
+  if (!rawIdentifier) {
+    return res.status(400).json({ error: 'Please enter your username or registered email address.' });
+  }
+
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const nowMs = Date.now();
+  const entry = forgotAttempts.get(ip);
+  if (entry && entry.resetAt > nowMs && entry.count >= 10) {
+    return res.status(429).json({ error: 'Too many reset requests. Please wait 15 minutes and try again.' });
+  }
+  const cur = entry && entry.resetAt > nowMs ? entry : { count: 0, resetAt: nowMs + LOGIN_WINDOW_MS };
+  cur.count += 1;
+  forgotAttempts.set(ip, cur);
+
+  try {
+    const user = db
+      .prepare('SELECT * FROM users WHERE (lower(email) = lower(?) OR lower(name) = lower(?)) AND is_active = 1 LIMIT 1')
+      .get(rawIdentifier, rawIdentifier);
+    if (user) {
+      await issueAndEmailPasswordReset({ user, requestedBy: 'self-service', req });
+    }
+  } catch {
+    // Never disclose whether account exists or leak mail errors on forgot-password
+  }
+
+  res.json({ success: true, message: genericMsg });
+});
+
+router.get('/auth/reset-password/verify', (req, res) => {
+  const rawToken = String(req.query.token || '').trim();
+  if (!rawToken) return res.status(400).json({ valid: false, error: 'Reset token is missing.' });
+  const tokenHash = hashResetToken(rawToken);
+  const row = db.prepare('SELECT id, user_id, expires_at, used_at FROM password_reset_tokens WHERE token_hash = ?').get(tokenHash);
+  if (!row) return res.status(400).json({ valid: false, error: 'This password reset link is invalid.' });
+  if (row.used_at) return res.status(400).json({ valid: false, error: 'This password reset link has already been used.' });
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    return res.status(400).json({ valid: false, error: 'This password reset link has expired. Please request a new one.' });
+  }
+  const user = db.prepare('SELECT id, is_active FROM users WHERE id = ?').get(row.user_id);
+  if (!user || !user.is_active) {
+    return res.status(400).json({ valid: false, error: 'This account is inactive or no longer exists.' });
+  }
+  res.json({ valid: true, expires_at: row.expires_at });
+});
+
+router.post('/auth/reset-password', (req, res) => {
+  const { token, password, confirm_password } = req.body || {};
+  const rawToken = String(token || '').trim();
+  if (!rawToken) return res.status(400).json({ error: 'Reset token is required.' });
+
+  const pwError = validatePassword(password, confirm_password);
+  if (pwError) return res.status(400).json({ error: pwError });
+
+  const tokenHash = hashResetToken(rawToken);
+  const row = db.prepare('SELECT * FROM password_reset_tokens WHERE token_hash = ?').get(tokenHash);
+  if (!row) return res.status(400).json({ error: 'This password reset link is invalid.' });
+  if (row.used_at) return res.status(400).json({ error: 'This password reset link has already been used.' });
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    return res.status(400).json({ error: 'This password reset link has expired. Please request a new one.' });
+  }
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id);
+  if (!user || !user.is_active) {
+    return res.status(400).json({ error: 'This account is inactive or no longer exists.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  db.exec('BEGIN');
+  try {
+    db.prepare(`UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`).run(
+      hashPassword(password),
+      user.id
+    );
+    db.prepare(`UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL`).run(nowIso, user.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  logAudit(user.email, 'PASSWORD_RESET_COMPLETED', 'user', user.id, 'Password reset via single-use token; existing sessions revoked');
+  res.json({
+    success: true,
+    message: 'Your password has been reset successfully. Existing sessions were signed out. Please sign in with your new password.',
   });
 });
 
@@ -1318,8 +1516,21 @@ router.put('/admin/users/:id', requireAuth, requireRole(ROLES.ADMIN), (req, res)
   const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'User not found.' });
   const b = req.body || {};
+  const nextName = b.name !== undefined ? String(b.name).trim() : existing.name;
+  const nextEmail = b.email !== undefined ? String(b.email).trim().toLowerCase() : existing.email;
+  if (!nextName) return res.status(400).json({ error: 'Full Name is required.' });
+  if (!nextEmail || !nextEmail.includes('@')) return res.status(400).json({ error: 'A valid Email Address is required.' });
+
   const role = b.role && Object.values(ROLES).includes(b.role) ? b.role : existing.role;
-  const passHash = b.password && String(b.password).length >= 8 ? hashPassword(b.password) : existing.password_hash;
+  const nextActive = b.is_active === undefined ? existing.is_active : b.is_active ? 1 : 0;
+
+  if (existing.id === req.user.id && !nextActive) {
+    return res.status(400).json({ error: 'You cannot deactivate your own active admin account.' });
+  }
+  if (existing.id === req.user.id && role !== ROLES.ADMIN) {
+    return res.status(400).json({ error: 'You cannot remove Admin role from your own active account.' });
+  }
+
   let timeoutMinutes = Number(existing.session_timeout_minutes) || 60;
   if (b.session_timeout_minutes !== undefined) {
     const parsed = Math.round(Number(b.session_timeout_minutes));
@@ -1328,21 +1539,102 @@ router.put('/admin/users/:id', requireAuth, requireRole(ROLES.ADMIN), (req, res)
     }
     timeoutMinutes = parsed;
   }
-  db.prepare(
-    `UPDATE users SET name = ?, role = ?, assigned_client_ids = ?, is_active = ?, password_hash = ?, session_timeout_minutes = ? WHERE id = ?`
-  ).run(
-    b.name !== undefined ? String(b.name).trim() : existing.name,
-    role,
-    JSON.stringify(Array.isArray(b.assigned_client_ids) ? b.assigned_client_ids : parseJsonSafe(existing.assigned_client_ids, [])),
-    b.is_active === undefined ? existing.is_active : b.is_active ? 1 : 0,
-    passHash,
-    timeoutMinutes,
-    existing.id
-  );
-  logAudit(req.user.email, 'USER_UPDATED', 'user', existing.id, `${existing.email} -> ${role} (session: ${timeoutMinutes}m)`);
+
+  let passHash = existing.password_hash;
+  let bumpTokenVersion = nextActive === 0 && existing.is_active === 1;
+  if (b.password !== undefined && String(b.password) !== '') {
+    const pwErr = validatePassword(b.password, b.confirm_password);
+    if (pwErr) return res.status(400).json({ error: pwErr });
+    passHash = hashPassword(b.password);
+    bumpTokenVersion = true;
+  }
+
+  const nextTokenVersion = bumpTokenVersion ? (Number(existing.token_version) || 1) + 1 : (Number(existing.token_version) || 1);
+
+  try {
+    db.prepare(
+      `UPDATE users SET name = ?, email = ?, role = ?, assigned_client_ids = ?, is_active = ?, password_hash = ?, session_timeout_minutes = ?, token_version = ? WHERE id = ?`
+    ).run(
+      nextName,
+      nextEmail,
+      role,
+      JSON.stringify(Array.isArray(b.assigned_client_ids) ? b.assigned_client_ids : parseJsonSafe(existing.assigned_client_ids, [])),
+      nextActive,
+      passHash,
+      timeoutMinutes,
+      nextTokenVersion,
+      existing.id
+    );
+  } catch (err) {
+    return res.status(400).json({ error: err.message.includes('UNIQUE') ? 'User email already exists.' : err.message });
+  }
+
+  logAudit(req.user.email, 'USER_UPDATED', 'user', existing.id, `${nextEmail} -> ${role} (active: ${Boolean(nextActive)}, session: ${timeoutMinutes}m)`);
   const updated = db.prepare('SELECT id, name, email, role, assigned_client_ids, is_active, session_timeout_minutes, created_at, last_login_at FROM users WHERE id = ?').get(existing.id);
   res.json({
     user: { ...updated, session_timeout_minutes: Number(updated.session_timeout_minutes) || 60, assigned_client_ids: parseJsonSafe(updated.assigned_client_ids, []), is_active: Boolean(updated.is_active) },
+  });
+});
+
+// Direct Admin Password Change (revokes existing sessions immediately)
+router.post('/admin/users/:id/change-password', requireAuth, requireRole(ROLES.ADMIN), (req, res) => {
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'User not found.' });
+
+  const { password, confirm_password } = req.body || {};
+  const pwErr = validatePassword(password, confirm_password);
+  if (pwErr) return res.status(400).json({ error: pwErr });
+
+  const nowIso = new Date().toISOString();
+  db.exec('BEGIN');
+  try {
+    db.prepare(`UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?`).run(
+      hashPassword(password),
+      existing.id
+    );
+    db.prepare(`UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL`).run(nowIso, existing.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  logAudit(req.user.email, 'ADMIN_CHANGED_USER_PASSWORD', 'user', existing.id, `Password updated directly for ${existing.email}; sessions revoked`);
+  res.json({
+    success: true,
+    is_self: req.user.id === existing.id,
+    message: `Password updated for ${existing.email}. Existing sessions have been revoked.`,
+  });
+});
+
+// Admin-Initiated Password Reset Email (single-use expiring link)
+router.post('/admin/users/:id/send-reset', requireAuth, requireRole(ROLES.ADMIN), async (req, res) => {
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'User not found.' });
+  if (!existing.is_active) {
+    return res.status(400).json({ error: 'Cannot send a password reset link to a deactivated user. Reactivate the account first.' });
+  }
+
+  const { mailResult, expiresAt } = await issueAndEmailPasswordReset({
+    user: existing,
+    requestedBy: req.user.email,
+    req,
+  });
+
+  if (mailResult.status === 'FAILED') {
+    return res.status(502).json({
+      error: `Failed to send reset email: ${mailResult.details || 'SMTP delivery error'}. Check Admin Email Ack settings.`,
+    });
+  }
+
+  res.json({
+    success: true,
+    delivery_status: mailResult.status,
+    expires_at: expiresAt,
+    message:
+      mailResult.status === 'SIMULATED'
+        ? `Password reset link generated for ${existing.email} (SMTP is off — link logged in Admin Email Ack Delivery Log). Expires in ${RESET_TOKEN_TTL_MINUTES} minutes.`
+        : `Password reset email sent to ${existing.email}. Link expires in ${RESET_TOKEN_TTL_MINUTES} minutes.`,
   });
 });
 

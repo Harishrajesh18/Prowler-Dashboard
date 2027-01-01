@@ -6,6 +6,7 @@ export const db = new DatabaseSync(DB_PATH);
 export function initSchema() {
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 10000;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS users (
@@ -17,9 +18,23 @@ export function initSchema() {
       assigned_client_ids TEXT DEFAULT '[]',
       is_active INTEGER NOT NULL DEFAULT 1,
       session_timeout_minutes INTEGER NOT NULL DEFAULT 60,
+      token_version INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       last_login_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      requested_by TEXT NOT NULL DEFAULT 'self',
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pwd_reset_user ON password_reset_tokens(user_id);
 
     CREATE TABLE IF NOT EXISTS clients (
       id TEXT PRIMARY KEY,
@@ -317,6 +332,9 @@ export function initSchema() {
   const userCols = db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name);
   if (!userCols.includes('session_timeout_minutes')) {
     db.exec(`ALTER TABLE users ADD COLUMN session_timeout_minutes INTEGER NOT NULL DEFAULT 60`);
+  }
+  if (!userCols.includes('token_version')) {
+    db.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1`);
   }
 
   // Ensure default processing_settings row exists

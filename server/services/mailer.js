@@ -59,10 +59,14 @@ export async function sendEmailNotification({ batchId = null, subject, htmlBody,
   }
 
   try {
+    const port = Number(settings.smtp_port) || 587;
     const transporter = nodemailer.createTransport({
       host: settings.smtp_host,
-      port: Number(settings.smtp_port) || 587,
-      secure: Boolean(settings.smtp_secure),
+      port,
+      secure: port === 465 ? true : port === 587 ? false : Boolean(settings.smtp_secure),
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
       auth: settings.smtp_user
         ? {
             user: settings.smtp_user,
