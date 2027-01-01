@@ -213,9 +213,9 @@ export default function SummaryDashboard({ onNotify, onOpenPreview }) {
           </div>
         </div>
 
-        <div className="h-[300px] w-full">
+        <div className="h-[340px] w-full">
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData} margin={{ top: 10, right: 16, left: 0, bottom: 60 }}>
+            <BarChart data={chartData} margin={{ top: 10, right: 16, left: 0, bottom: 72 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
               <XAxis
                 dataKey="shortLabel"
@@ -223,7 +223,7 @@ export default function SummaryDashboard({ onNotify, onOpenPreview }) {
                 angle={-25}
                 textAnchor="end"
                 interval={0}
-                height={70}
+                height={85}
               />
               <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#475569' }} />
               <Tooltip
